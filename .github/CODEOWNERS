@@ -1,0 +1,10 @@
+# Changes to these paths need a review from cloud-operations, enforced by the ruleset on main.
+# Last matching rule wins.
+
+# Workflows and composite actions, including the ones that assume AWS roles
+/.github/               @restatedev/cloud-operations
+
+# Cloud infrastructure for test clusters and the cluster broker client
+/aws/                   @restatedev/cloud-operations
+/gcp/                   @restatedev/cloud-operations
+/scripts/catalog.mts    @restatedev/cloud-operations
