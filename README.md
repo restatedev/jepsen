@@ -27,10 +27,12 @@ gh workflow run jepsen.yml -R restatedev/jepsen --ref main
 ```
 
 It provisions three workers through the bounded Service Catalog broker, runs short
-`set-vo`, `set-mds-s3`, and `set-mds-ddb` workloads, then waits for cluster deletion.
+`set-vo`, `set-mds-s3`, `set-mds-ddb` and `set-mds-gcs` workloads, then waits for
+cluster deletion.
 Only one cluster can be active. The broker expires leases after two hours if the
 runner disappears. Scheduled runs remain disabled. This workflow does not use the
-legacy CDK provisioning commands below or the GCP service-account key.
+legacy CDK provisioning commands below. It reaches the GCS bucket with a short-lived
+token from workload identity federation, not a key; see [gcp](gcp).
 
 ### Test infrastructure
 
@@ -58,10 +60,10 @@ just destroy-aws-cluster
 
 #### GCS bucket for the object-store metadata workload
 
-The `set-mds-gcs` workload needs a GCS bucket and a service account key. They live in the `restate-runtime-ci` GCP project and are managed by the Terraform module in [gcp](gcp), whose README covers setup and key rotation. To run the workload locally, mint a key into `gcp-credentials.json` and pass the bucket name:
+The `set-mds-gcs` workload needs a GCS bucket and a Google access token. The bucket lives in the `restate-runtime-ci` GCP project and is managed by the Terraform module in [gcp](gcp), whose README covers how CI gets its token. To run the workload locally, write a token for your own Google account into `gcp-token.env` and pass the bucket name:
 
 ```shell
-just gcp-key-file
+just gcp-token-file
 just run-test set-mds-gcs partition-random-node ghcr.io/restatedev/restate:main restate-jepsen-tests-us-east4
 ```
 

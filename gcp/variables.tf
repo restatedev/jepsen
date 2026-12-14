@@ -27,3 +27,15 @@ variable "object_expiry_days" {
   type        = number
   default     = 7
 }
+
+variable "github_repository_id" {
+  description = "Immutable ID of restatedev/jepsen (gh api repos/restatedev/jepsen --jq .id)"
+  type        = string
+  default     = "638682298"
+}
+
+variable "github_owner_id" {
+  description = "Immutable ID of the restatedev organization"
+  type        = string
+  default     = "97341811"
+}

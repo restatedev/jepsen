@@ -109,8 +109,6 @@
              :additional-env
              {:RESTATE_METADATA_CLIENT__PATH (str "s3://" metadata-bucket "/" (metadata-prefix opts))}}})))
 
-(def gcp-credentials-mount-path "/gcp-credentials.json")
-
 ;; GCS allows about one write per second to a single object and throttles the rest with
 ;; HTTP 429. Every add rewrites the same object, so beyond this rate extra requests only add
 ;; throttling, retry backoff and client timeouts, which fail the post-heal liveness check.
@@ -120,28 +118,27 @@
 
 (defn workload-gcs
   "Restate Metadata Store-backed Set test workload, using the object-store backend with a GCS
-  bucket. Restate reads the bucket natively via gs:// and authenticates with a service account
-  key, which is bind-mounted into the container from --gcp-credentials-file and picked up
-  through Google Application Default Credentials."
+  bucket. Restate reads the bucket natively via gs:// and authenticates with a short-lived
+  Google access token (GOOGLE_BEARER_TOKEN), passed from --gcp-token-env-file to the container
+  as a root-only Docker env file. The token cannot be refreshed, so it must outlive the test."
   [opts]
   (let [gcs-bucket (:gcs-bucket opts)
-        credentials-file (:gcp-credentials-file opts)]
+        token-env-file (:gcp-token-env-file opts)]
     (when (nil? gcs-bucket)
       (throw (IllegalArgumentException. "Required parameter missing: :gcs-bucket")))
-    (when (nil? credentials-file)
-      (throw (IllegalArgumentException. "Required parameter missing: :gcp-credentials-file")))
+    (when (nil? token-env-file)
+      (throw (IllegalArgumentException. "Required parameter missing: :gcp-token-env-file")))
     (merge (workload opts)
            {:max-rate gcs-max-rate
             :metadata-backend {:store :gcs
                                :bucket gcs-bucket
                                :key (str (metadata-prefix opts) "/" set-key)
-                               :credentials-file credentials-file}
+                               :token-env-file token-env-file}
             :workload-opts
             {:restate-config-toml "restate-server-object-store-metadata.toml"
-             :mounted-files {credentials-file gcp-credentials-mount-path}
+             :env-files [token-env-file]
              :additional-env
-             {:RESTATE_METADATA_CLIENT__PATH (str "gs://" gcs-bucket "/" (metadata-prefix opts))
-              :GOOGLE_APPLICATION_CREDENTIALS gcp-credentials-mount-path}}})))
+             {:RESTATE_METADATA_CLIENT__PATH (str "gs://" gcs-bucket "/" (metadata-prefix opts))}}})))
 
 ;; TODO: setup of the Minio server itself is not yet automated, start a server on a node as follows:
 ;;

@@ -60,31 +60,27 @@
         (is (= "env-secret-key" (:secret-access-key result)))))))
 
 (deftest workload-gcs-validation-test
-  (let [credentials-file (doto (java.io.File/createTempFile "gcp-credentials" ".json") .deleteOnExit)]
-    (spit credentials-file "{}")
-
+  (let [token-file "gcp-token.env"]
     (testing "workload-gcs requires a bucket"
       (is (thrown-with-msg? IllegalArgumentException
                             #"Required parameter missing: :gcs-bucket"
                             (set-mds/workload-gcs {:unique-id "test-id"
-                                                   :gcp-credentials-file (.getPath credentials-file)}))))
+                                                   :gcp-token-env-file token-file}))))
 
-    (testing "workload-gcs requires a credentials file"
+    (testing "workload-gcs requires a token file"
       (is (thrown-with-msg? IllegalArgumentException
-                            #"Required parameter missing: :gcp-credentials-file"
+                            #"Required parameter missing: :gcp-token-env-file"
                             (set-mds/workload-gcs {:gcs-bucket "test-bucket"
                                                    :unique-id "test-id"}))))
 
-    (testing "workload-gcs mounts the credentials file and points Restate at the bucket"
+    (testing "workload-gcs passes the token as an env file, never as a value in the test map"
       (let [workload-opts (:workload-opts (set-mds/workload-gcs {:gcs-bucket "test-bucket"
                                                                  :unique-id "test-id"
-                                                                 :gcp-credentials-file (.getPath credentials-file)}))]
-        (is (= {(.getPath credentials-file) set-mds/gcp-credentials-mount-path}
-               (:mounted-files workload-opts)))
+                                                                 :gcp-token-env-file token-file}))]
+        (is (= [token-file] (:env-files workload-opts)))
         (is (= "gs://test-bucket/metadata-test-id"
                (get-in workload-opts [:additional-env :RESTATE_METADATA_CLIENT__PATH])))
-        (is (= set-mds/gcp-credentials-mount-path
-               (get-in workload-opts [:additional-env :GOOGLE_APPLICATION_CREDENTIALS])))))))
+        (is (not-any? #(re-find #"^GOOGLE_" (name %)) (keys (:additional-env workload-opts))))))))
 
 (defn- metadata-client-type
   "The metadata client type a workload configures, via its environment or its config file."
@@ -106,7 +102,7 @@
     (is (= "object-store" (metadata-client-type (set-mds/workload-gcs
                                                   (assoc opts
                                                          :gcs-bucket "test-bucket"
-                                                         :gcp-credentials-file (.getPath (doto (java.io.File/createTempFile "gcp-credentials" ".json") .deleteOnExit)))))))
+                                                         :gcp-token-env-file "gcp-token.env")))))
     (is (= "object-store" (metadata-client-type (set-mds/workload-minio opts))))
     (is (= "dynamo-db" (metadata-client-type (set-mds/workload-ddb opts))))))
 
@@ -121,7 +117,7 @@
             (:metadata-backend (set-mds/workload-gcs
                                 (assoc opts
                                        :gcs-bucket "test-bucket"
-                                       :gcp-credentials-file (.getPath (doto (java.io.File/createTempFile "gcp-credentials" ".json") .deleteOnExit))))))))
+                                       :gcp-token-env-file "gcp-token.env"))))))
     (is (nil? (:metadata-backend (set-mds/workload opts))))))
 
 (deftest metadata-backend-checker-test
@@ -145,13 +141,13 @@
       (is (= set-mds/gcs-max-rate
              (:rate (restate-test
                      (assoc opts :workload "set-mds-gcs" :rate 100 :gcs-bucket "b"
-                            :gcp-credentials-file (.getPath (doto (java.io.File/createTempFile "gcp-credentials" ".json") .deleteOnExit))))))))
+                            :gcp-token-env-file "gcp-token.env"))))))
     (testing "workloads without a cap keep --rate"
       (is (= 100 (:rate (restate-test (assoc opts :workload "set-mds" :rate 100))))))
     (testing "a lower --rate stays below the cap"
       (is (= 1 (:rate (restate-test
                        (assoc opts :workload "set-mds-gcs" :rate 1 :gcs-bucket "b"
-                              :gcp-credentials-file (.getPath (doto (java.io.File/createTempFile "gcp-credentials" ".json") .deleteOnExit))))))))))
+                              :gcp-token-env-file "gcp-token.env"))))))))
 
 (deftest unique-run-ids-test
   (let [opts {:nodes ["n1"] :concurrency 1 :rate 10 :time-limit 10 :dedicated-service-nodes 0
