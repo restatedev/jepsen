@@ -9,13 +9,13 @@
  * https://github.com/restatedev/jepsen/blob/main/LICENSE
  */
 
-// A GCS bucket for the object-store metadata workloads, plus a service account that the
-// Jepsen worker nodes (which run in AWS) authenticate as. Each test run writes under a
-// unique prefix, so the bucket is shared across runs and objects are expired by a
-// lifecycle rule rather than cleaned up per run.
+// A GCS bucket for the object-store metadata workloads, and the workload identity federation
+// that lets the Jepsen main workflow reach it with short-lived tokens instead of a key. Each
+// test run writes under a unique prefix, so the bucket is shared across runs and objects are
+// expired by a lifecycle rule rather than cleaned up per run.
 //
-// The service account key is deliberately not managed here, so that the Terraform state
-// holds no secrets; mint it with `just gcp-key-to-github` or `just gcp-key-file`.
+// The service account below is what the old key-based runs used. Remove it, which also
+// deletes its key, once a federated run has passed.
 
 terraform {
   required_version = ">= 1.5"
@@ -44,7 +44,7 @@ provider "google" {
 }
 
 resource "google_project_service" "apis" {
-  for_each = toset(["cloudresourcemanager.googleapis.com", "iam.googleapis.com", "storage.googleapis.com"])
+  for_each = toset(["cloudresourcemanager.googleapis.com", "iam.googleapis.com", "storage.googleapis.com", "sts.googleapis.com"])
 
   service            = each.value
   disable_on_destroy = false
@@ -103,4 +103,46 @@ resource "google_storage_bucket_iam_member" "jepsen" {
   bucket = google_storage_bucket.metadata.name
   role   = google_project_iam_custom_role.metadata_object_store.id
   member = google_service_account.jepsen.member
+}
+
+// GitHub Actions exchanges its OIDC token for a Google access token with no service account in
+// between. The provider accepts tokens only from the Jepsen workflow file on main, identified by
+// the repository's immutable ID; a fork, another branch, another workflow or a pull request
+// event is refused at the exchange.
+resource "google_iam_workload_identity_pool" "github" {
+  workload_identity_pool_id = "jepsen-github"
+  display_name              = "Jepsen GitHub Actions"
+  description               = "restatedev/jepsen main workflow, for the set-mds-gcs test bucket"
+
+  depends_on = [google_project_service.apis]
+}
+
+resource "google_iam_workload_identity_pool_provider" "github" {
+  workload_identity_pool_id          = google_iam_workload_identity_pool.github.workload_identity_pool_id
+  workload_identity_pool_provider_id = "github"
+  display_name                       = "GitHub Actions"
+
+  oidc {
+    issuer_uri = "https://token.actions.githubusercontent.com"
+  }
+
+  attribute_mapping = {
+    "google.subject"          = "assertion.sub"
+    "attribute.repository_id" = "assertion.repository_id"
+  }
+
+  attribute_condition = join(" && ", [
+    "assertion.repository_id == '${var.github_repository_id}'",
+    "assertion.repository_owner_id == '${var.github_owner_id}'",
+    "assertion.ref == 'refs/heads/main'",
+    "assertion.workflow_ref == 'restatedev/jepsen/.github/workflows/jepsen.yml@refs/heads/main'",
+    "assertion.event_name in ['push', 'schedule', 'workflow_dispatch']",
+  ])
+}
+
+// Same custom role as the service account: object get, create and delete on this bucket only.
+resource "google_storage_bucket_iam_member" "github" {
+  bucket = google_storage_bucket.metadata.name
+  role   = google_project_iam_custom_role.metadata_object_store.id
+  member = "principalSet://iam.googleapis.com/${google_iam_workload_identity_pool.github.name}/attribute.repository_id/${var.github_repository_id}"
 }

@@ -15,10 +15,10 @@ inputs:
     description: "Jepsen workers cluster AWS stack name"
     required: true
   gcsBucket:
-    description: "GCS bucket for the set-mds-gcs workload; requires gcpCredentials"
+    description: "GCS bucket for the set-mds-gcs workload; requires gcpWorkloadIdentityProvider"
     required: false
-  gcpCredentials:
-    description: "GCP service account key (JSON) with object access to gcsBucket"
+  gcpWorkloadIdentityProvider:
+    description: "Workload identity provider (terraform output in gcp/) that grants the main workflow access to gcsBucket; the job needs id-token: write"
     required: false
   testConfig:
     description: "Jepsen test run configuration"
@@ -54,7 +54,7 @@ runs:
       shell: bash
       working-directory: ./${{ inputs.workDir }}
       env:
-        GCP_CREDENTIALS: ${{ inputs.gcpCredentials }}
+        GCP_WORKLOAD_IDENTITY_PROVIDER: ${{ inputs.gcpWorkloadIdentityProvider }}
       run: |
         set +e
 
@@ -67,16 +67,11 @@ runs:
         echo "Using Restate image: \`${JEPSEN_RESTATE_IMAGE}\`" >> $GITHUB_STEP_SUMMARY
         echo >> $GITHUB_STEP_SUMMARY
 
-        # The set-mds-gcs workload needs a GCS bucket and a service account key, which the test
-        # runner uploads to the worker nodes; the key never enters the Jepsen test map or logs.
-        GCS_ARGS=()
-        if [ -n "${GCP_CREDENTIALS}" ]; then
-          # mktemp creates the file readable by us only; RUNNER_TEMP is outside the uploaded store.
-          GCP_KEY_FILE=$(mktemp "${RUNNER_TEMP}/gcp-credentials.XXXXXX") || exit 1
-          trap 'rm -f "${GCP_KEY_FILE}"' EXIT
-          printf '%s' "${GCP_CREDENTIALS}" > "${GCP_KEY_FILE}" || exit 1
-          GCS_ARGS=(--gcs-bucket "${{ inputs.gcsBucket }}" --gcp-credentials-file "${GCP_KEY_FILE}")
-        fi
+        # The set-mds-gcs workload needs a GCS bucket and a short-lived Google access token, which
+        # the test runner uploads to the worker nodes; the token never enters the test map or logs.
+        # RUNNER_TEMP is outside the uploaded store directory.
+        GCP_TOKEN_FILE="${RUNNER_TEMP}/gcs-token.env"
+        trap 'rm -f "${GCP_TOKEN_FILE}"' EXIT
 
         echo "Checking for node connectivity..."
         CONNECTIVITY_MAX_RETRIES=5
@@ -136,6 +131,13 @@ runs:
               while [ $RETRY_COUNT -lt $MAX_RETRIES ] && [ "$SUCCESS" = false ]; do
                 if [ $RETRY_COUNT -gt 0 ]; then
                   echo "Retry attempt $RETRY_COUNT of $((MAX_RETRIES - 1)) for test $((COMPLETED_TESTS + 1))"
+                fi
+
+                GCS_ARGS=()
+                if [ "${WORKLOAD}" = set-mds-gcs ] && [ -n "${GCP_WORKLOAD_IDENTITY_PROVIDER}" ]; then
+                  # Tokens last an hour and cannot be refreshed, so every test gets a new one.
+                  node --experimental-strip-types scripts/gcs-token.mts "${GCP_TOKEN_FILE}" || exit 1
+                  GCS_ARGS=(--gcs-bucket "${{ inputs.gcsBucket }}" --gcp-token-env-file "${GCP_TOKEN_FILE}")
                 fi
 
                 CURRENT_BEFORE=$(readlink store/current 2>/dev/null)

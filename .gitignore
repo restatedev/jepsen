@@ -29,4 +29,5 @@ gcp/.terraform.lock.hcl
 gcp/terraform.tfstate*
 gcp/*.tfvars
 gcp-credentials.json
+gcp-token.env
 gcp-credentials.*

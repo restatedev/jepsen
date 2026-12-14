@@ -8,3 +8,4 @@
 /aws/                   @restatedev/cloud-operations
 /gcp/                   @restatedev/cloud-operations
 /scripts/catalog.mts    @restatedev/cloud-operations
+/scripts/gcs-token.mts  @restatedev/cloud-operations

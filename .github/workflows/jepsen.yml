@@ -57,20 +57,34 @@ jobs:
           AWS_SESSION_TOKEN: ${{ steps.acquire-auth.outputs.aws-session-token }}
         run: node --experimental-strip-types scripts/catalog.mts acquire
       - name: Run short Jepsen workloads
+        env:
+          # A resource name, not a secret; `terraform output` in gcp/ prints it.
+          GCP_WORKLOAD_IDENTITY_PROVIDER: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
         run: |
-          for workload in set-vo set-mds-s3 set-mds-ddb; do
+          # Outside the uploaded store directory, and readable by the runner user only.
+          token_file="${RUNNER_TEMP}/gcs-token.env"
+          trap 'rm -f "${token_file}"' EXIT
+          for workload in set-vo set-mds-s3 set-mds-ddb set-mds-gcs; do
             rm -f store/current
+            gcs_args=()
+            if [ "$workload" = set-mds-gcs ]; then
+              # Google access tokens last an hour and cannot be refreshed: mint one per test.
+              node --experimental-strip-types scripts/gcs-token.mts "${token_file}"
+              gcs_args=(--gcs-bucket restate-jepsen-tests-us-east4 --gcp-token-env-file "${token_file}")
+            fi
             lein run test \
               --nodes-file aws/nodes.txt --username admin \
               --ssh-private-key aws/private-key.pem \
               --dynamodb-table "$(jq -r '.catalog.DynamoDbMetadataTableName' aws/cdk-outputs.json)" \
               --snapshot-bucket "$(jq -r '.catalog.BucketName' aws/cdk-outputs.json)" \
               --metadata-bucket "$(jq -r '.catalog.BucketName' aws/cdk-outputs.json)" \
+              "${gcs_args[@]}" \
               --workload "$workload" --nemesis partition-random-node \
               --image ghcr.io/restatedev/restate:main \
               --time-limit 30 --rate 10 --concurrency 5n \
               --num-partitions 1 --test-count 1 --leave-db-running false
             grep -q 'Everything looks good' store/current/jepsen.log
+            rm -f "${token_file}"
           done
       - name: Authenticate for cleanup
         if: ${{ always() && steps.cluster.outcome != 'skipped' && steps.acquire-auth.outcome == 'success' }}

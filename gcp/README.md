@@ -7,9 +7,9 @@ Everything lives in the `restate-runtime-ci` project, which is reserved for gene
 | Resource | Managed by | Purpose |
 | --- | --- | --- |
 | `restate-jepsen-tests-us-east4` bucket | this module | Metadata written by test runs, under a unique prefix per run, expired after 7 days |
-| `restate-jepsen-tests` service account | this module | The identity Restate uses on the worker nodes |
-| `jepsenMetadataObjectStore` custom role | this module | Object get, create and delete, bound on the test bucket only |
-| Service account key | `just` recipes | Stored in the `GCP_CREDENTIALS` secret of restatedev/jepsen |
+| `jepsen-github` workload identity pool and `github` provider | this module | Lets the Jepsen `main` workflow exchange its GitHub OIDC token for a one-hour Google access token |
+| `jepsenMetadataObjectStore` custom role | this module | Object get, create and delete, bound on the test bucket only, for the pool's principal |
+| `restate-jepsen-tests` service account | this module | Used by the old key-based runs. To be removed, with its key and the `GCP_CREDENTIALS` secret, once a federated run passes |
 | `restate-runtime-ci-tfstate` bucket | by hand | Terraform state, under one prefix per stack (`jepsen` here) |
 
 The bucket is in `us-east4` because it is in the same metro as the `us-east-1` cluster.
@@ -25,26 +25,35 @@ just create-gcs-bucket
 
 `create-gcs-bucket` runs `terraform init` and `apply`, and the state is shared through the state bucket, so anyone with access to the project can pick up where the last person left off.
 
-## Service account key
+## Access without keys
 
-The key is not a Terraform resource, so the state contains no secrets. Mint a key directly into the GitHub secret, without writing it to disk, or into a local `gcp-credentials.json` (gitignored) for runs from your machine:
+There is no key. The workflow proves its identity to Google with the OIDC token GitHub issues
+to every run, and gets a one-hour access token in return:
+
+1. [gcs-token.mts](../scripts/gcs-token.mts) requests a GitHub OIDC token for the pool's
+   provider and exchanges it at Google STS (the token exchange service). The provider's
+   attribute condition accepts only `restatedev/jepsen` (by immutable ID), branch `main`, the
+   `jepsen.yml` workflow and the `push`, `schedule` and `workflow_dispatch` events.
+2. The script writes the token to a Docker env file (`GOOGLE_BEARER_TOKEN=...`) that only the
+   runner user can read, outside the uploaded `store` directory.
+3. The runner passes the file with `--gcp-token-env-file`. Setup uploads it to each node as a
+   root-only file and gives it to the Restate container with `--env-file`; see
+   `upload-env-files` in [jepsen.clj](../src/restate/jepsen.clj). Restate's GCS client (the
+   `object_store` crate) reads `GOOGLE_BEARER_TOKEN` as a static token.
+
+Only the file's path ends up in the Jepsen test map, which Jepsen logs and stores with the
+results. The token cannot be refreshed, so the workflow mints a new one before every
+`set-mds-gcs` test, and a single test must finish within the hour.
+
+After `terraform apply`, set the provider name as a repository variable (not a secret):
 
 ```shell
-just gcp-key-to-github
-just gcp-key-file
+gh variable set GCP_WORKLOAD_IDENTITY_PROVIDER --repo restatedev/jepsen \
+  --body "$(cd gcp && terraform output -raw workload_identity_provider)"
 ```
 
-To rotate, mint a new key, then delete the superseded ones that `just gcp-keys` lists.
-
-A key is needed because the worker nodes run outside GCP. Restate's GCS client (the `object_store` crate) accepts a service account key, an Application Default Credentials file, or Compute Engine instance metadata. It has no support for workload identity federation.
-
-How the key travels at test time:
-
-1. In CI, [run-tests](../.github/actions/run-tests/action.yml) writes the secret to a file only the runner user can read, and deletes it when the step exits.
-2. The runner passes the file with `--gcp-credentials-file`. Setup uploads it to each node as a root-only file and bind-mounts it read-only into the Restate container; see `upload-mounted-files` in [jepsen.clj](../src/restate/jepsen.clj).
-3. The workload sets `GOOGLE_APPLICATION_CREDENTIALS` to the mounted path; see `workload-gcs` in [set_metadata_store.clj](../src/restate/jepsen/set_metadata_store.clj).
-
-Only the file's path ends up in the Jepsen test map, which Jepsen logs and stores with the results.
+For a run from your machine, `just gcp-token-file` writes a token for your own Google account
+into `gcp-token.env` (gitignored); your account needs object access to the bucket.
 
 ## State bucket
 

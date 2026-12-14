@@ -35,10 +35,10 @@
     :gcs (str "gs://" bucket "/" key)
     :dynamodb (str "dynamodb://" table "/" key)))
 
-(defn- script-args [{:keys [store bucket table key credentials-file]}]
+(defn- script-args [{:keys [store bucket table key token-env-file]}]
   (case store
     :s3 [:s3 bucket key]
-    :gcs [:gcs bucket key (u/mounted-file-node-path credentials-file)]
+    :gcs [:gcs bucket key (u/mounted-file-node-path token-env-file)]
     :dynamodb [:dynamodb table key]))
 
 (defn- lookup! [backend]

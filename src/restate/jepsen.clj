@@ -109,6 +109,20 @@
                     ["--volume" (str node-path ":" container-path ":ro")])))
         mounted-files))
 
+(defn- upload-env-files
+  "Uploads each local Docker env file to the node as a root-only file and returns the Docker
+  --env-file arguments. Used for short-lived credentials: the values never appear on the
+  command line, in the test map or in the uploaded results."
+  [env-files]
+  (when (seq env-files)
+    (c/exec :install :-d :-m "700" :-o "root" :-g "root" u/mounted-files-root))
+  (into []
+        (mapcat (fn [local-path]
+                  (let [node-path (u/mounted-file-node-path local-path)]
+                    (upload-private! local-path node-path)
+                    ["--env-file" node-path])))
+        env-files))
+
 (defn restate
   "A deployment of Restate server."
   [opts]
@@ -142,7 +156,8 @@
                                             (map (fn [n] (str "http://" n ":5122")))
                                             (str/join ","))
                                        "]")
-               mounted-file-volumes (upload-mounted-files (:mounted-files test))]
+               mounted-file-volumes (upload-mounted-files (:mounted-files test))
+               env-file-args (upload-env-files (:env-files test))]
            (c/exec
             :docker
             :run
@@ -159,6 +174,7 @@
             :--volume (str restate-config ":/config.toml")
             :--volume "/opt/restate/restate-data:/restate-data"
             mounted-file-volumes
+            env-file-args
             (docker-env (merge {:RESTATE_DEFAULT_NUM_PARTITIONS (:num-partitions opts)
                                 :RESTATE_METADATA_CLIENT__ADDRESSES metadata-addresses
                                 :RESTATE_ADVERTISED_ADDRESS (str "http://" node ":5122")
@@ -367,7 +383,7 @@
    [nil "--dynamodb-table NAME" "[Optional] DynamoDB table to use for dynamo-db metadata backend"]
    [nil "--metadata-bucket NAME" "[Optional] S3 bucket to use for object-store metadata backend"]
    [nil "--gcs-bucket NAME" "[Optional] GCS bucket to use for object-store metadata backend"]
-   [nil "--gcp-credentials-file PATH" "[Optional] GCP service account key (JSON) granting access to the GCS bucket"]
+   [nil "--gcp-token-env-file PATH" "[Optional] Docker env file setting GOOGLE_BEARER_TOKEN to a Google access token for the GCS bucket"]
    [nil "--snapshot-bucket NAME" "[Optional] Bucket to use for partition snapshots"]
    [nil "--access-key-id ID" "[Optional] Explicit access key for object store access"]
    [nil "--secret-access-key SECRET" "[Optional] Explicit secret key for object store access"]
