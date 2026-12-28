@@ -15,6 +15,7 @@
   (:require
    [cheshire.core :as json]
    [clojure.java.shell :as sh]
+   [clojure.set :as set]
    [clojure.string :as str]
    [clojure.tools.logging :refer [info warn]]
    [hato.client :as hc]
@@ -85,15 +86,15 @@
         (:stats (json/parse-string (:body res) true))))))
 
 (defn- maybe-trigger-snapshot-async!
-  "For S3 snapshot workloads, triggers a snapshot while an S3 fault is active so short runs
-  genuinely exercise snapshot uploads under storage chaos."
+  "For object-store snapshot workloads (S3/GCS/Azure), triggers a snapshot while a storage
+  fault is active so short runs genuinely exercise snapshot uploads under storage chaos."
   [test]
-  (when (= :s3-snapshot (get-in test [:metadata-backend :store]))
+  (when (#{:s3-snapshot :gcs-snapshot :azure-snapshot} (get-in test [:metadata-backend :store]))
     (future
       (try
         (metadata-backend/trigger-snapshot! test (first (:nodes test)))
         (catch Exception e
-          (info "Background snapshot during active S3 fault failed as expected:" (.getMessage e)))))))
+          (info "Background snapshot during active storage fault failed as expected:" (.getMessage e)))))))
 
 ;; --- Layer 2: net-agent sidecar (fail-closed iptables + tc netem) ---
 
@@ -1161,9 +1162,127 @@
 
 ;; --- Compound FIS Grey Storm ---
 
+(defn gcs-brownout-nemesis
+  "Injects GCS 503 backendError (40%) + latency brownout on GCS traffic (scoped to a random
+  AZ for metadata-store workloads, or cluster-wide for snapshot workloads so the snapshot
+  leader is guaranteed to hit the fault)."
+  []
+  (stateful-nemesis
+   (fn [test]
+     (let [snapshot? (= :gcs-snapshot (get-in test [:metadata-backend :store]))
+           zones (zones-map test)
+           zone (when-not snapshot? (rand-nth (keys zones)))
+           cidr (when zone (get zones zone))
+           before (storage-proxy-stats test)
+           base-rule (cond-> {:backend "gcs"}
+                       cidr (assoc :source_ips [cidr]))]
+       (set-storage-rules!
+        test
+        [(merge base-rule
+                {:id "gcs-brownout-err"
+                 :probability 0.4
+                 :action "error"
+                 :status 503
+                 :error_code "backendError"})
+         (merge base-rule
+                {:id "gcs-brownout-delay"
+                 :probability 0.6
+                 :action "delay"
+                 :delay_ms 250
+                 :jitter_ms 100})])
+       (maybe-trigger-snapshot-async! test)
+       {:fault :gcs-brownout
+        :zone (or zone "all")
+        :cidr cidr
+        :nodes (if zone (nodes-in-zone test zone) (vec (:nodes test)))
+        :before-stats before}))
+   (fn [test state]
+     (let [after (storage-proxy-stats test)
+           delta (storage-delta (:before-stats state) after)]
+       (clear-storage-rules! test {:strict? true})
+       (merge {:healed (:fault state) :zone (:zone state) :verified-healed? true} delta)))))
+
+(defn gcs-commit-drop-nemesis
+  "Drops TCP connections AFTER GCS commits a 2xx POST/PUT/PATCH write (ambiguous commit)."
+  []
+  (stateful-nemesis
+   (fn [test]
+     (let [before (storage-proxy-stats test)]
+       (set-storage-rules!
+        test
+        [{:id "gcs-commit-drop"
+          :backend "gcs"
+          :methods ["POST" "PUT" "PATCH"]
+          :probability 0.5
+          :action "commit_then_drop"}])
+       (maybe-trigger-snapshot-async! test)
+       {:fault :gcs-commit-drop :nodes (vec (:nodes test)) :before-stats before}))
+   (fn [test state]
+     (let [after (storage-proxy-stats test)
+           delta (storage-delta (:before-stats state) after)]
+       (clear-storage-rules! test {:strict? true})
+       (let [manifest-check (metadata-backend/verify-snapshot-manifest-if-present! test)]
+         (merge {:healed (:fault state)
+                 :verified-healed? (:valid? manifest-check true)
+                 :manifest-check manifest-check}
+                delta))))))
+
+(defn azure-brownout-nemesis
+  "Injects Azure Blob 503 ServerBusy (40%) + latency brownout on cluster snapshot traffic."
+  []
+  (stateful-nemesis
+   (fn [test]
+     (let [before (storage-proxy-stats test)]
+       (set-storage-rules!
+        test
+        [{:id "azure-brownout-err"
+          :backend "azure"
+          :probability 0.4
+          :action "error"
+          :status 503
+          :error_code "ServerBusy"}
+         {:id "azure-brownout-delay"
+          :backend "azure"
+          :probability 0.5
+          :action "delay"
+          :delay_ms 250
+          :jitter_ms 100}])
+       (maybe-trigger-snapshot-async! test)
+       {:fault :azure-brownout :nodes (vec (:nodes test)) :before-stats before}))
+   (fn [test state]
+     (let [after (storage-proxy-stats test)
+           delta (storage-delta (:before-stats state) after)]
+       (clear-storage-rules! test {:strict? true})
+       (merge {:healed (:fault state) :verified-healed? true} delta)))))
+
+(defn azure-commit-drop-nemesis
+  "Drops TCP connections AFTER Azurite commits a 2xx PUT write (ambiguous commit)."
+  []
+  (stateful-nemesis
+   (fn [test]
+     (let [before (storage-proxy-stats test)]
+       (set-storage-rules!
+        test
+        [{:id "azure-commit-drop"
+          :backend "azure"
+          :methods ["PUT"]
+          :probability 0.6
+          :action "commit_then_drop"}])
+       (maybe-trigger-snapshot-async! test)
+       {:fault :azure-commit-drop :nodes (vec (:nodes test)) :before-stats before}))
+   (fn [test state]
+     (let [after (storage-proxy-stats test)
+           delta (storage-delta (:before-stats state) after)]
+       (clear-storage-rules! test {:strict? true})
+       (let [manifest-check (metadata-backend/verify-snapshot-manifest-if-present! test)]
+         (merge {:healed (:fault state)
+                 :verified-healed? (:valid? manifest-check true)
+                 :manifest-check manifest-check}
+                delta))))))
+
 (defn fis-grey-storm-nemesis
   "Randomly injects a compatible FIS-grade fault class on each nemesis cycle:
-  zonal/asymmetric network faults, compatible S3/DDB brownouts, and EBS slow/pause."
+  zonal/asymmetric network faults, compatible S3/DDB/GCS/Azure brownouts, and EBS slow/pause."
   []
   (let [candidates-fn (fn [test]
                         (let [backends (or (:uses-backends test) #{})]
@@ -1172,6 +1291,8 @@
                                    (network-grey-failure-nemesis)]
                             (contains? backends :s3) (conj (s3-brownout-nemesis))
                             (contains? backends :dynamodb) (conj (ddb-brownout-nemesis))
+                            (contains? backends :gcs) (conj (gcs-brownout-nemesis))
+                            (contains? backends :azure) (conj (azure-brownout-nemesis))
                             (disk-fault-enabled? test) (into [(ebs-slow-nemesis) (ebs-pause-nemesis)]))))
         active (atom nil)]
     (reify nemesis/Nemesis
@@ -1208,6 +1329,10 @@
    "s3-brownout"                  (s3-brownout-nemesis)
    "s3-commit-drop"               (s3-commit-drop-nemesis)
    "ddb-brownout"                 (ddb-brownout-nemesis)
+   "gcs-brownout"                 (gcs-brownout-nemesis)
+   "gcs-commit-drop"              (gcs-commit-drop-nemesis)
+   "azure-brownout"               (azure-brownout-nemesis)
+   "azure-commit-drop"            (azure-commit-drop-nemesis)
    "storage-blackhole"            (storage-blackhole-nemesis)
    "ebs-pause"                    (ebs-pause-nemesis)
    "ebs-slow"                     (ebs-slow-nemesis)
@@ -1241,6 +1366,8 @@
 (def ^:private s3-nemesis-names
   #{"s3-brownout" "s3-commit-drop" "snapshot-latest-commit-drop" "snapshot-restore-after-trim"})
 (def ^:private ddb-nemesis-names #{"ddb-brownout"})
+(def ^:private gcs-nemesis-names #{"gcs-brownout" "gcs-commit-drop"})
+(def ^:private azure-nemesis-names #{"azure-brownout" "azure-commit-drop"})
 
 (defn validate-nemesis-compatibility!
   "Fails fast before starting Jepsen if the requested nemesis cannot meaningfully exercise
@@ -1260,9 +1387,19 @@
                (not (contains? backends :dynamodb)))
       (throw (IllegalArgumentException.
               (str "Nemesis " nem " requires a workload using DynamoDB, but " (:workload opts) " uses " backends))))
-    (when (and (= "storage-blackhole" nem) (empty? backends))
+    (when (and (contains? gcs-nemesis-names nem)
+               (not (contains? backends :gcs)))
       (throw (IllegalArgumentException.
-              (str "Nemesis storage-blackhole requires a workload using S3 or DynamoDB, but " (:workload opts) " uses neither"))))))
+              (str "Nemesis " nem " requires a workload using GCS, but " (:workload opts) " uses " backends))))
+    (when (and (contains? azure-nemesis-names nem)
+               (not (contains? backends :azure)))
+      (throw (IllegalArgumentException.
+              (str "Nemesis " nem " requires a workload using Azure Blob, but " (:workload opts) " uses " backends))))
+    (when (and (= "storage-blackhole" nem)
+               (empty? (set/intersection #{:s3 :dynamodb :gcs :azure} backends)))
+      (throw (IllegalArgumentException.
+              (str "Nemesis storage-blackhole requires a workload using S3, DynamoDB, GCS, or Azure, but "
+                   (:workload opts) " uses " backends))))))
 
 (defn- fis-fault-issues [start-val stop-val]
   (let [fault (:fault start-val)]
@@ -1279,19 +1416,19 @@
         (not (:verified-healed? stop-val)) (conj (str fault " rules were not verified healed"))
         (not (pos? (:packets-affected stop-val 0))) (conj (str fault " affected 0 mesh packets")))
 
-      (#{:s3-brownout :ddb-brownout :storage-blackhole} fault)
+      (#{:s3-brownout :ddb-brownout :gcs-brownout :azure-brownout :storage-blackhole} fault)
       (cond-> []
         (not (pos? (:faulted-delta stop-val 0)))
         (conj (str fault " injected 0 storage faults (proxied-delta=" (:proxied-delta stop-val 0) ")")))
 
-      (#{:s3-commit-drop :snapshot-latest-commit-drop} fault)
+      (#{:s3-commit-drop :gcs-commit-drop :azure-commit-drop :snapshot-latest-commit-drop} fault)
       (cond-> []
         (not (pos? (:committed-and-dropped-delta stop-val 0)))
         (conj (str fault " confirmed 0 upstream 2xx commits dropped (faulted-delta="
                    (:faulted-delta stop-val 0) ")"))
-        (and (= :snapshot-latest-commit-drop fault)
+        (and (#{:snapshot-latest-commit-drop :gcs-commit-drop :azure-commit-drop} fault)
              (false? (get-in stop-val [:manifest-check :valid?])))
-        (conj (str "snapshot-latest-commit-drop produced dangling snapshot manifest: "
+        (conj (str fault " produced dangling snapshot manifest: "
                    (pr-str (get-in stop-val [:manifest-check :errors])))))
 
       (#{:ebs-pause :hyperdisk-leader-stall :hyperdisk-zonal-outage :hyperdisk-staggered-follower} fault)

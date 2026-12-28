@@ -124,9 +124,9 @@ To see the full list of supported workloads and nemesis options, refer to [resta
 
 #### Multi-AZ local Docker mode (recommended)
 
-You can run the full 3-node multi-AZ test suite locally on a single Mac or Linux machine without AWS credentials, SSH, or EC2 provisioning. The local stack ([local/docker-compose.yml](local/docker-compose.yml) and [scripts/local-cluster.mts](scripts/local-cluster.mts)) runs VersityGW (S3-compatible with conditional PUT locking), DynamoDB Local, and the bundled Restate SDK services on a dual-network (`mesh` + `mgmt`) topology and emits a `TopologyManifest` at `local/cluster.json`.
+You can run the full 3-node multi-AZ test suite locally on a single Mac or Linux machine without AWS/GCP/Azure credentials, SSH, or EC2 provisioning. The local stack ([local/docker-compose.yml](local/docker-compose.yml) and [scripts/local-cluster.mts](scripts/local-cluster.mts)) runs VersityGW (S3-compatible with conditional PUT locking), DynamoDB Local, a local GCS XML+JSON emulator (`x-goog-if-generation-match` CAS), Azurite (Azure Blob), an external Witness service, an L7 `storage-proxy`, and the bundled Restate SDK services on a dual-network (`mesh` + `mgmt`) topology and emits a `TopologyManifest` at `local/cluster.json`.
 
-Start the warm backing stack (takes ~1s):
+Start the warm backing stack:
 
 ```shell
 just local-up
@@ -136,24 +136,31 @@ Run any workload and nemesis against the local 3-node cluster (~45-50s per run):
 
 ```shell
 just local-test set-vo partition-random-node 15
-just local-test set-mds-s3 partition-random-node 15
-just local-test set-mds-ddb partition-random-node 15
-just local-test set-vo-s3 kill-random-node 15
+just local-test set-mds-s3 s3-commit-drop 15
+just local-test set-mds-gcs gcs-commit-drop 15
+just local-test set-mds-ddb ddb-brownout 15
+just local-test set-vo-s3 snapshot-restore-after-trim 15
+just local-test set-vo-gcs gcs-brownout 15
+just local-test set-vo-az azure-commit-drop 15
+just local-test vo-exclusive clock-skew-forward 15
+just local-test idem-ingress kill-services 15
 ```
 
-Or run the full 4-workload local smoke matrix (`set-vo`, `set-mds-s3`, `set-mds-ddb`, `set-vo-s3`) or the 6-scenario FIS-grade fault matrix:
+Or run the local smoke matrix, FIS-grade fault matrix, or GCP Hyperdisk outage repros (`internal#206` / `restate#5843`):
 
 ```shell
 just local-smoke
 just local-fis-smoke
+just local-hyperdisk-repro
 ```
 
 Available local FIS-grade fault nemeses (backed by [local/fault-plane](local/fault-plane)):
 
 - **Network (`net-agent` sidecar on mesh interface)**: `zonal-partition`, `asymmetric-partition`, `tcp-reset-partition`, `network-grey-failure` (`tc netem` delay/jitter/loss), plus `partition-random-node`
-- **Storage / S3 / DynamoDB (L7 `storage-proxy`)**: `s3-brownout` (zonal 503 `SlowDown` + latency), `s3-commit-drop` (commit conditional PUT upstream then drop socket), `ddb-brownout` (zonal `ThrottlingException` + latency), `storage-blackhole`
-- **EBS / Disk (FUSE3 `disk-fault-fs` on `/restate-data`)**: `ebs-pause` (`aws:ebs:pause-volume-io`), `ebs-slow` (grey `fsync` latency), `ebs-io-error` (transient `EIO`)
-- **Process & Compound**: `kill-random-node`, `pause-random-node`, `nuke-partition-state`, `fis-grey-storm` (cycles across network, storage, and EBS faults)
+- **Storage / S3 / DynamoDB / GCS / Azure Blob (L7 `storage-proxy`)**: `s3-brownout`, `s3-commit-drop`, `ddb-brownout`, `gcs-brownout`, `gcs-commit-drop`, `azure-brownout`, `azure-commit-drop`, `snapshot-latest-commit-drop`, `snapshot-restore-after-trim`, `storage-blackhole`
+- **EBS / Hyperdisk / Disk / LazyFS (FUSE3 `disk-fault-fs` on `/restate-data`)**: `ebs-pause`, `ebs-slow`, `ebs-io-error`, `ebs-enospc`, `ebs-readonly`, `lazyfs-quorum-powerloss`, `wal-bitflip-logstore`, `wal-bitflip-metadata`, `wal-truncate-logstore`, `hyperdisk-leader-stall`, `hyperdisk-grey-db-stall`, `hyperdisk-zonal-outage`, `hyperdisk-staggered-follower`
+- **Wall-Clock Skew (`LD_PRELOAD` `libclockskew.so`)**: `clock-skew-forward` (`+5s`), `clock-skew-backward` (`-5s`), `clock-skew-jump-large` (`+65s`)
+- **Process & Compound**: `kill-random-node`, `pause-random-node`, `nuke-partition-state`, `kill-services`, `fis-grey-storm`
 
 To test a locally compiled `restate-server` Linux binary without building or uploading a Docker tarball, pass `--restate-bin /path/to/restate-server` alongside `--cluster-manifest local/cluster.json`. When finished, tear down the local backing stack with `just local-down`.
 

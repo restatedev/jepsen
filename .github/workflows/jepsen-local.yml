@@ -132,7 +132,9 @@ jobs:
             "idem-ingress:kill-services"
             "set-mds-s3:s3-brownout"
             "set-mds-s3:s3-commit-drop"
+            "set-mds-gcs:gcs-brownout"
             "set-vo-s3:snapshot-restore-after-trim"
+            "set-vo-az:azure-brownout"
             "set-mds-ddb:ddb-brownout"
           )
           if [ "${DISK_FAULT_ENABLED}" = "true" ]; then

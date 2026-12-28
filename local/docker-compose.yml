@@ -44,8 +44,14 @@ services:
       S3_UPSTREAM_PORT: "7070"
       DDB_UPSTREAM_HOST: ${JEPSEN_MESH_PREFIX:-10.99}.0.11
       DDB_UPSTREAM_PORT: "8000"
+      GCS_UPSTREAM_HOST: ${JEPSEN_MESH_PREFIX:-10.99}.0.14
+      GCS_UPSTREAM_PORT: "4443"
+      AZURE_UPSTREAM_HOST: ${JEPSEN_MESH_PREFIX:-10.99}.0.15
+      AZURE_UPSTREAM_PORT: "10000"
       S3_LISTEN_PORT: "7070"
       DDB_LISTEN_PORT: "8000"
+      GCS_LISTEN_PORT: "4443"
+      AZURE_LISTEN_PORT: "10000"
       CONTROL_PORT: "9990"
     command: ["node", "--experimental-strip-types", "/opt/storage-proxy/server.mts"]
     volumes:
@@ -55,9 +61,43 @@ services:
     depends_on:
       - s3
       - dynamodb
+      - gcs
+      - azurite
     networks:
       mesh:
         ipv4_address: ${JEPSEN_MESH_PREFIX:-10.99}.0.20
+
+  gcs:
+    image: ${JEPSEN_NODE_IMAGE:-node:22-alpine}
+    container_name: ${JEPSEN_LOCAL_CLUSTER_ID:-restate-jepsen-local}-gcs
+    environment:
+      GCS_PORT: "4443"
+    command: ["node", "--experimental-strip-types", "/opt/gcs-emulator/server.mts"]
+    volumes:
+      - ./fault-plane/gcs-emulator:/opt/gcs-emulator:ro
+    ports:
+      - "127.0.0.1:${JEPSEN_GCS_PORT:-29443}:4443"
+    networks:
+      mesh:
+        ipv4_address: ${JEPSEN_MESH_PREFIX:-10.99}.0.14
+
+  azurite:
+    image: ${JEPSEN_AZURITE_IMAGE:-mcr.microsoft.com/azure-storage/azurite:latest}
+    container_name: ${JEPSEN_LOCAL_CLUSTER_ID:-restate-jepsen-local}-azurite
+    command:
+      - "azurite-blob"
+      - "--blobHost"
+      - "0.0.0.0"
+      - "--blobPort"
+      - "10000"
+      - "--inMemoryPersistence"
+      - "--skipApiVersionCheck"
+      - "--silent"
+    ports:
+      - "127.0.0.1:${JEPSEN_AZURE_PORT:-29100}:10000"
+    networks:
+      mesh:
+        ipv4_address: ${JEPSEN_MESH_PREFIX:-10.99}.0.15
 
   services:
     image: ${JEPSEN_NODE_IMAGE:-node:22-alpine}

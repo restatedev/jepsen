@@ -21,14 +21,24 @@
    [clojure.java.shell :as sh]
    [clojure.string :as str]
    [clojure.tools.logging :refer [info]]
+   [hato.client :as hc]
    [jepsen
     [checker :as checker]
     [control :as c]
     [generator :as gen]
     [nemesis :as nemesis]]
+   [restate.http :as hu]
    [restate.jepsen.aws-sigv4 :as sigv4]
    [restate.jepsen.cluster-manifest :as manifest]
-   [restate.util :as u]))
+   [restate.util :as u])
+  (:import
+   (java.net URI URLEncoder)
+   (java.nio.charset StandardCharsets)
+   (java.time ZoneOffset ZonedDateTime)
+   (java.time.format DateTimeFormatter)
+   (java.util Base64)
+   (javax.crypto Mac)
+   (javax.crypto.spec SecretKeySpec)))
 
 (def ^:private verify-f :verify-metadata-backend)
 (def ^:private script-local-path "resources/verify-metadata.sh")
@@ -36,11 +46,13 @@
 
 (defn location
   "A human-readable address of the expected key or prefix, e.g. s3://bucket/prefix/key."
-  [{:keys [store bucket table key prefix]}]
+  [{:keys [store bucket container table key prefix]}]
   (case store
     :s3 (str "s3://" bucket "/" key)
     :s3-snapshot (str "s3://" bucket "/" prefix)
     :gcs (str "gs://" bucket "/" key)
+    :gcs-snapshot (str "gs://" bucket "/" prefix)
+    :azure-snapshot (str "az://" container "/" prefix)
     :dynamodb (str "dynamodb://" table "/" key)))
 
 (defn snapshot-latest-keys
@@ -84,11 +96,73 @@
       (check-snapshot-cli-output! (str (get out node)))
       out)))
 
-(defn- verify-snapshot-manifest-direct!
+(defn- url-encode-path-segment [s]
+  (-> (URLEncoder/encode (str s) "UTF-8")
+      (str/replace "+" "%20")))
+
+(defn- gcs-object-url [endpoint bucket key media?]
+  (str (str/replace endpoint #"/+$" "")
+       "/storage/v1/b/" (url-encode-path-segment bucket)
+       "/o/" (url-encode-path-segment key)
+       (when media? "?alt=media")))
+
+(defn- gcs-object-exists? [{:keys [endpoint bucket key]}]
+  (let [url (gcs-object-url endpoint bucket key false)
+        res (hc/get url {:http-client hu/client
+                         :timeout 10000
+                         :throw-exceptions? false})]
+    (if (= 200 (:status res))
+      {:found? true}
+      {:found? false :error (str "GCS GET " url " returned HTTP " (:status res))})))
+
+(defn- gcs-get-object [{:keys [endpoint bucket key]}]
+  (let [url (gcs-object-url endpoint bucket key true)
+        res (hc/get url {:http-client hu/client
+                         :timeout 10000
+                         :throw-exceptions? false})]
+    (if (= 200 (:status res))
+      {:found? true :body (:body res)}
+      {:found? false :status (:status res) :error (str "GCS GET " url " returned HTTP " (:status res))})))
+
+(defn- azure-shared-key-headers [{:keys [method account-name account-key resource-path]}]
+  (let [x-ms-date (.format DateTimeFormatter/RFC_1123_DATE_TIME (ZonedDateTime/now ZoneOffset/UTC))
+        x-ms-version "2023-11-03"
+        canonical-headers (str "x-ms-date:" x-ms-date "\nx-ms-version:" x-ms-version "\n")
+        canonical-resource (str "/" account-name resource-path)
+        string-to-sign (str/join "\n"
+                                 [(str/upper-case (name method))
+                                  "" "" "" "" "" "" "" "" "" "" ""
+                                  (str canonical-headers canonical-resource)])
+        key-bytes (.decode (Base64/getDecoder) ^String account-key)
+        mac (doto (Mac/getInstance "HmacSHA256")
+              (.init (SecretKeySpec. key-bytes "HmacSHA256")))
+        sig (.encodeToString (Base64/getEncoder)
+                             (.doFinal mac (.getBytes string-to-sign StandardCharsets/UTF_8)))]
+    {"x-ms-date" x-ms-date
+     "x-ms-version" x-ms-version
+     "authorization" (str "SharedKey " account-name ":" sig)}))
+
+(defn- azure-blob-request [{:keys [method endpoint account-name account-key container key]}]
+  (let [url (str (str/replace endpoint #"/+$" "") "/" container "/" key)
+        url-path (.getPath (URI. url))
+        headers (azure-shared-key-headers {:method method
+                                           :account-name account-name
+                                           :account-key account-key
+                                           :resource-path url-path})
+        req-fn (if (= method :head) hc/head hc/get)
+        res (req-fn url {:http-client hu/client
+                         :headers headers
+                         :timeout 10000
+                         :throw-exceptions? false})]
+    (if (= 200 (:status res))
+      {:found? true :body (:body res)}
+      {:found? false :status (:status res) :error (str "Azure " (str/upper-case (name method)) " " url " returned HTTP " (:status res))})))
+
+(defn- verify-snapshot-manifest-with-ops!
   "Validates a partition's latest.json AND every referenced snapshot metadata.json and SST
-  file in S3 so a dangling latest.json manifest (e.g. from commit-drop) always fails."
-  [s3-opts latest-key]
-  (let [latest-res (sigv4/s3-get-object (assoc s3-opts :key latest-key))]
+  file in any object store (S3, GCS, or Azure Blob) so a dangling latest.json always fails."
+  [get-fn exists-fn latest-key]
+  (let [latest-res (get-fn latest-key)]
     (if-not (:found? latest-res)
       {:found? false :key latest-key :error (:error latest-res)}
       (let [latest (json/parse-string (:body latest-res) true)
@@ -97,7 +171,7 @@
         (if (str/blank? snap-path)
           {:found? false :key latest-key :error (str latest-key " missing :path field")}
           (let [meta-key (str part-dir "/" snap-path "/metadata.json")
-                meta-res (sigv4/s3-get-object (assoc s3-opts :key meta-key))]
+                meta-res (get-fn meta-key)]
             (if-not (:found? meta-res)
               {:found? false :key meta-key
                :error (str "dangling snapshot manifest " latest-key " -> missing " meta-key)}
@@ -107,7 +181,7 @@
                                            (str/replace (str (:name f)) #"^/+" "")))
                                     (:files meta-doc))
                     missing-files (->> file-keys
-                                       (remove #(:found? (sigv4/s3-object-exists? (assoc s3-opts :key %))))
+                                       (remove #(:found? (exists-fn %)))
                                        vec)]
                 (cond
                   (empty? file-keys)
@@ -125,26 +199,53 @@
                    :snapshot-id (:snapshot_id latest)
                    :verified-files (cons meta-key file-keys)})))))))))
 
+(defn- snapshot-ops-for-test [test backend]
+  (let [store (:store backend)]
+    (case store
+      :s3-snapshot
+      (let [cfg (get-in test [:cluster-manifest :backends :s3])]
+        (when-let [endpoint (:direct_endpoint cfg)]
+          (let [{:keys [access-key-id secret-access-key]} (manifest/backend-creds test :s3)
+                s3-opts {:endpoint endpoint
+                         :region (:region cfg "us-east-1")
+                         :access-key-id access-key-id
+                         :secret-access-key secret-access-key
+                         :bucket (:bucket backend)}]
+            {:get-fn #(sigv4/s3-get-object (assoc s3-opts :key %))
+             :exists-fn #(sigv4/s3-object-exists? (assoc s3-opts :key %))})))
+
+      :gcs-snapshot
+      (let [cfg (get-in test [:cluster-manifest :backends :gcs])]
+        (when-let [endpoint (:direct_endpoint cfg)]
+          {:get-fn #(gcs-get-object {:endpoint endpoint :bucket (:bucket backend) :key %})
+           :exists-fn #(gcs-object-exists? {:endpoint endpoint :bucket (:bucket backend) :key %})}))
+
+      :azure-snapshot
+      (let [cfg (get-in test [:cluster-manifest :backends :azure])]
+        (when-let [endpoint (:direct_endpoint cfg)]
+          (let [{:keys [account-name account-key]} (manifest/backend-creds test :azure)
+                base {:endpoint endpoint
+                      :account-name (or account-name (:account_name cfg))
+                      :account-key account-key
+                      :container (:container backend)}]
+            {:get-fn #(azure-blob-request (assoc base :method :get :key %))
+             :exists-fn #(azure-blob-request (assoc base :method :head :key %))})))
+
+      nil)))
+
 (defn verify-snapshot-manifest-if-present!
   "Immediately checks any published latest.json -> metadata.json -> *.sst chain during a
   fault window (e.g., right after snapshot-latest-commit-drop) before a later periodic
   snapshot could overwrite a dangling manifest. Returns {:checked? false} if no latest.json
   was published yet, or {:checked? true :valid? bool ...} when present."
   [test]
-  (let [backend (:metadata-backend test)
-        cfg (get-in test [:cluster-manifest :backends :s3])]
-    (if (and (= :s3-snapshot (:store backend)) (:direct_endpoint cfg))
-      (let [{:keys [access-key-id secret-access-key]} (manifest/backend-creds test :s3)
-            s3-opts {:endpoint (:direct_endpoint cfg)
-                     :region (:region cfg "us-east-1")
-                     :access-key-id access-key-id
-                     :secret-access-key secret-access-key
-                     :bucket (:bucket backend)}
-            present-keys (filter #(:found? (sigv4/s3-object-exists? (assoc s3-opts :key %)))
+  (let [backend (:metadata-backend test)]
+    (if-let [{:keys [get-fn exists-fn]} (and backend (snapshot-ops-for-test test backend))]
+      (let [present-keys (filter #(:found? (exists-fn %))
                                  (snapshot-latest-keys backend))]
         (if (empty? present-keys)
           {:checked? false :valid? true}
-          (let [results (mapv #(verify-snapshot-manifest-direct! s3-opts %) present-keys)
+          (let [results (mapv #(verify-snapshot-manifest-with-ops! get-fn exists-fn %) present-keys)
                 failed (filter (complement :found?) results)]
             {:checked? true
              :valid? (empty? failed)
@@ -157,47 +258,50 @@
   directly from the test driver host against a manifest backend's direct_endpoint, reading
   credentials on-demand from disk. Never overwrites an existing latest.json before checking it."
   [test node backend]
-  (let [store (:store backend)
-        cfg-key (if (= :s3-snapshot store) :s3 store)
-        cfg (get-in test [:cluster-manifest :backends cfg-key])]
-    (when-let [endpoint (:direct_endpoint cfg)]
-      (let [{:keys [access-key-id secret-access-key]} (manifest/backend-creds test cfg-key)
-            region (:region cfg "us-east-1")]
-        (case store
-          :s3 (sigv4/s3-object-exists?
-               {:endpoint endpoint
-                :region region
-                :access-key-id access-key-id
-                :secret-access-key secret-access-key
-                :bucket (:bucket backend)
-                :key (:key backend)})
-          :s3-snapshot (let [s3-opts {:endpoint endpoint
-                                      :region region
-                                      :access-key-id access-key-id
-                                      :secret-access-key secret-access-key
-                                      :bucket (:bucket backend)}
-                             keys (snapshot-latest-keys backend)
-                             any-existing? (some #(:found? (sigv4/s3-object-exists? (assoc s3-opts :key %))) keys)]
-                         ;; Do NOT overwrite an existing latest.json (e.g., created during a commit-drop
-                         ;; fault window) before verifying it; only trigger a snapshot if none exists yet.
-                         (when-not any-existing?
-                           (trigger-snapshot! test node))
-                         (let [results (mapv #(verify-snapshot-manifest-direct! s3-opts %) keys)
-                               failed (filter (complement :found?) results)]
-                           (if (empty? failed)
-                             {:found? true
-                              :verified-keys keys
-                              :verified-snapshots (mapv :snapshot-id results)}
-                             {:found? false
-                              :error (str/join "; " (map :error failed))})))
-          :dynamodb (sigv4/dynamodb-item-exists?
-                     {:endpoint endpoint
-                      :region region
-                      :access-key-id access-key-id
-                      :secret-access-key secret-access-key
-                      :table (:table backend)
-                      :key (:key backend)})
-          nil)))))
+  (let [store (:store backend)]
+    (cond
+      (#{:s3-snapshot :gcs-snapshot :azure-snapshot} store)
+      (when-let [{:keys [get-fn exists-fn]} (snapshot-ops-for-test test backend)]
+        (let [keys (snapshot-latest-keys backend)
+              any-existing? (some #(:found? (exists-fn %)) keys)]
+          (when-not any-existing?
+            (trigger-snapshot! test node))
+          (let [results (mapv #(verify-snapshot-manifest-with-ops! get-fn exists-fn %) keys)
+                failed (filter (complement :found?) results)]
+            (if (empty? failed)
+              {:found? true
+               :verified-keys keys
+               :verified-snapshots (mapv :snapshot-id results)}
+              {:found? false
+               :error (str/join "; " (map :error failed))}))))
+
+      (= :gcs store)
+      (when-let [endpoint (get-in test [:cluster-manifest :backends :gcs :direct_endpoint])]
+        (gcs-object-exists? {:endpoint endpoint
+                             :bucket (:bucket backend)
+                             :key (:key backend)}))
+
+      :else
+      (let [cfg (get-in test [:cluster-manifest :backends store])]
+        (when-let [endpoint (:direct_endpoint cfg)]
+          (let [{:keys [access-key-id secret-access-key]} (manifest/backend-creds test store)
+                region (:region cfg "us-east-1")]
+            (case store
+              :s3 (sigv4/s3-object-exists?
+                   {:endpoint endpoint
+                    :region region
+                    :access-key-id access-key-id
+                    :secret-access-key secret-access-key
+                    :bucket (:bucket backend)
+                    :key (:key backend)})
+              :dynamodb (sigv4/dynamodb-item-exists?
+                         {:endpoint endpoint
+                          :region region
+                          :access-key-id access-key-id
+                          :secret-access-key secret-access-key
+                          :table (:table backend)
+                          :key (:key backend)})
+              nil)))))))
 
 (defn verifying-nemesis
   "Wraps a nemesis so that it also handles the final lookup of the expected key or snapshot."

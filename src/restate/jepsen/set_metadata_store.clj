@@ -135,28 +135,39 @@
 
 (defn workload-gcs
   "Restate Metadata Store-backed Set test workload, using the object-store backend with a GCS
-  bucket. Restate reads the bucket natively via gs:// and authenticates with a service account
-  key, which is bind-mounted into the container from --gcp-credentials-file and picked up
-  through Google Application Default Credentials."
+  bucket. Supports both real GCS (--gcp-credentials-file) and local fake-gcs-server emulator
+  (:gcs-base-url from cluster manifest, using GOOGLE_BASE_URL + GOOGLE_SKIP_SIGNATURE=true)."
   [opts]
   (let [gcs-bucket (:gcs-bucket opts)
+        gcs-base-url (:gcs-base-url opts)
         credentials-file (:gcp-credentials-file opts)]
     (when (nil? gcs-bucket)
       (throw (IllegalArgumentException. "Required parameter missing: :gcs-bucket")))
-    (when (nil? credentials-file)
+    (when (and (nil? gcs-base-url) (nil? credentials-file))
       (throw (IllegalArgumentException. "Required parameter missing: :gcp-credentials-file")))
     (merge (workload opts)
-           {:max-rate gcs-max-rate
-            :metadata-backend {:store :gcs
-                               :bucket gcs-bucket
-                               :key (str (metadata-prefix opts) "/" set-key)
-                               :credentials-file credentials-file}
-            :workload-opts
-            {:restate-config-toml "restate-server-object-store-metadata.toml"
-             :mounted-files {credentials-file gcp-credentials-mount-path}
-             :additional-env
-             {:RESTATE_METADATA_CLIENT__PATH (str "gs://" gcs-bucket "/" (metadata-prefix opts))
-              :GOOGLE_APPLICATION_CREDENTIALS gcp-credentials-mount-path}}})))
+           (cond-> {:uses-backends #{:gcs}
+                    :metadata-backend (cond-> {:store :gcs
+                                               :bucket gcs-bucket
+                                               :key (str (metadata-prefix opts) "/" set-key)}
+                                        credentials-file (assoc :credentials-file credentials-file))
+                    :workload-opts
+                    (cond-> {:restate-config-toml "restate-server-object-store-metadata.toml"
+                             :additional-env
+                             (cond-> {:RESTATE_METADATA_CLIENT__PATH (str "gs://" gcs-bucket "/" (metadata-prefix opts))}
+                               gcs-base-url (assoc :GOOGLE_BASE_URL gcs-base-url
+                                                   :GOOGLE_SKIP_SIGNATURE "true"
+                                                   :GOOGLE_SERVICE_ACCOUNT_KEY
+                                                   (json/generate-string
+                                                    {:private_key "fake"
+                                                     :private_key_id "fake"
+                                                     :client_email "jepsen@local.invalid"
+                                                     :disable_oauth true
+                                                     :gcs_base_url gcs-base-url}))
+                               credentials-file (assoc :GOOGLE_APPLICATION_CREDENTIALS gcp-credentials-mount-path))}
+                      credentials-file (assoc :mounted-files {credentials-file gcp-credentials-mount-path}))}
+             ;; Only cap rate against real GCS's ~1 write/sec single-object limit; local emulator handles full rate.
+             (nil? gcs-base-url) (assoc :max-rate gcs-max-rate)))))
 
 ;; TODO: setup of the Minio server itself is not yet automated, start a server on a node as follows:
 ;;

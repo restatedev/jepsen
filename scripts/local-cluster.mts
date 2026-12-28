@@ -37,12 +37,20 @@ const secretAccessKey = process.env.JEPSEN_AWS_SECRET_ACCESS_KEY ?? "jepsen-secr
 const region = process.env.JEPSEN_AWS_REGION ?? "us-east-1";
 const s3Port = Number(process.env.JEPSEN_S3_PORT ?? "29000");
 const ddbPort = Number(process.env.JEPSEN_DDB_PORT ?? "28000");
+const gcsPort = Number(process.env.JEPSEN_GCS_PORT ?? "29443");
+const azurePort = Number(process.env.JEPSEN_AZURE_PORT ?? "29100");
 const servicesPort = Number(process.env.JEPSEN_SERVICES_PORT ?? "29080");
 const witnessPort = Number(process.env.JEPSEN_WITNESS_PORT ?? "29090");
 const faultProxyPort = Number(process.env.JEPSEN_FAULT_PROXY_PORT ?? "29990");
 const ingressPortBase = Number(process.env.JEPSEN_INGRESS_PORT_BASE ?? "28080");
 const adminPortBase = Number(process.env.JEPSEN_ADMIN_PORT_BASE ?? "29070");
 const bucketName = process.env.JEPSEN_S3_BUCKET ?? "restate-jepsen";
+const gcsBucketName = process.env.JEPSEN_GCS_BUCKET ?? "restate-jepsen";
+const azureContainerName = process.env.JEPSEN_AZURE_CONTAINER ?? "restate-jepsen";
+const azureAccountName = process.env.JEPSEN_AZURE_ACCOUNT_NAME ?? "devstoreaccount1";
+const azureAccountKey =
+  process.env.JEPSEN_AZURE_ACCOUNT_KEY ??
+  "Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6IFsuFq2UVErCz4I6tq/K1SZFPTOtr/KBHBeksoGMGw==";
 const tableName = process.env.JEPSEN_DDB_TABLE ?? "restate-jepsen-metadata";
 const nodeCount = Number(process.env.JEPSEN_LOCAL_NODES ?? "3");
 const netAgentImage = "restate-jepsen-net-agent:local";
@@ -117,6 +125,19 @@ interface TopologyManifest {
       region: string;
       access_key_id: string;
       secret_access_key: string;
+    };
+    gcs: {
+      bucket: string;
+      endpoint: string;
+      direct_endpoint: string;
+      skip_signature: boolean;
+    };
+    azure: {
+      container: string;
+      endpoint: string;
+      direct_endpoint: string;
+      account_name: string;
+      account_key: string;
     };
   };
   fault_plane: {
@@ -355,6 +376,82 @@ async function waitForWitness() {
   });
 }
 
+async function ensureGcsBucket() {
+  const baseUrl = `http://127.0.0.1:${gcsPort}`;
+  await waitForHttp("GCS emulator bucket", async () => {
+    const check = await fetch(`${baseUrl}/storage/v1/b/${encodeURIComponent(gcsBucketName)}`, {
+      signal: AbortSignal.timeout(2000),
+    });
+    if (check.status === 200) return true;
+    const create = await fetch(`${baseUrl}/storage/v1/b?project=jepsen-local`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ name: gcsBucketName }),
+      signal: AbortSignal.timeout(2000),
+    });
+    return create.status === 200 || create.status === 409;
+  });
+}
+
+function azureSharedKeyAuth(opts: {
+  method: string;
+  resourcePath: string;
+  queryParams: Record<string, string>;
+  xMsDate: string;
+  xMsVersion: string;
+}): string {
+  const canonicalHeaders = `x-ms-date:${opts.xMsDate}\nx-ms-version:${opts.xMsVersion}\n`;
+  const canonicalQuery = Object.keys(opts.queryParams)
+    .sort()
+    .map((k) => `\n${k.toLowerCase()}:${opts.queryParams[k]}`)
+    .join("");
+  const canonicalResource = `/${azureAccountName}${opts.resourcePath}${canonicalQuery}`;
+  const stringToSign = [
+    opts.method,
+    "", // Content-Encoding
+    "", // Content-Language
+    "", // Content-Length (empty for 0)
+    "", // Content-MD5
+    "", // Content-Type
+    "", // Date
+    "", // If-Modified-Since
+    "", // If-Match
+    "", // If-None-Match
+    "", // If-Unmodified-Since
+    "", // Range
+    `${canonicalHeaders}${canonicalResource}`,
+  ].join("\n");
+  const sig = createHmac("sha256", Buffer.from(azureAccountKey, "base64"))
+    .update(stringToSign, "utf8")
+    .digest("base64");
+  return `SharedKey ${azureAccountName}:${sig}`;
+}
+
+async function ensureAzureContainer() {
+  const baseUrl = `http://127.0.0.1:${azurePort}/${azureAccountName}`;
+  await waitForHttp("Azurite Blob container", async () => {
+    const xMsDate = new Date().toUTCString();
+    const xMsVersion = "2023-11-03";
+    const auth = azureSharedKeyAuth({
+      method: "PUT",
+      resourcePath: `/${azureAccountName}/${azureContainerName}`,
+      queryParams: { restype: "container" },
+      xMsDate,
+      xMsVersion,
+    });
+    const res = await fetch(`${baseUrl}/${encodeURIComponent(azureContainerName)}?restype=container`, {
+      method: "PUT",
+      headers: {
+        "x-ms-date": xMsDate,
+        "x-ms-version": xMsVersion,
+        authorization: auth,
+      },
+      signal: AbortSignal.timeout(2000),
+    });
+    return res.status === 201 || res.status === 409;
+  });
+}
+
 function ensureFaultPlaneImages() {
   const netAgentDir = join(repoRoot, "local", "fault-plane", "net-agent");
   const diskFaultDir = join(repoRoot, "local", "fault-plane", "disk-fault-fs");
@@ -435,6 +532,19 @@ function buildManifest(): TopologyManifest {
         access_key_id: accessKeyId,
         secret_access_key: secretAccessKey,
       },
+      gcs: {
+        bucket: gcsBucketName,
+        endpoint: `http://${meshPrefix}.0.20:4443`,
+        direct_endpoint: `http://127.0.0.1:${gcsPort}`,
+        skip_signature: true,
+      },
+      azure: {
+        container: azureContainerName,
+        endpoint: `http://${meshPrefix}.0.20:10000/${azureAccountName}`,
+        direct_endpoint: `http://127.0.0.1:${azurePort}/${azureAccountName}`,
+        account_name: azureAccountName,
+        account_key: azureAccountKey,
+      },
     },
     fault_plane: {
       storage_proxy_url: `http://127.0.0.1:${faultProxyPort}`,
@@ -499,6 +609,8 @@ async function up() {
   await Promise.all([
     ensureS3Bucket(),
     ensureDynamoDbTable(),
+    ensureGcsBucket(),
+    ensureAzureContainer(),
     waitForStorageProxy(),
     waitForWitness(),
     waitForServices(),
@@ -520,6 +632,8 @@ async function reset() {
   await Promise.all([
     ensureS3Bucket(),
     ensureDynamoDbTable(),
+    ensureGcsBucket(),
+    ensureAzureContainer(),
     waitForStorageProxy(),
     waitForWitness(),
     waitForServices(),
@@ -539,6 +653,8 @@ function collect(outDir: string) {
     `${clusterId}-storage-proxy`,
     `${clusterId}-s3`,
     `${clusterId}-dynamodb`,
+    `${clusterId}-gcs`,
+    `${clusterId}-azurite`,
   ];
   for (const name of containers) {
     const logs = runDocker(["logs", "--timestamps", name], true);

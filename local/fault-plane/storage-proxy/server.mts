@@ -24,7 +24,7 @@
 
 import http from "node:http";
 
-type Backend = "s3" | "dynamodb";
+type Backend = "s3" | "dynamodb" | "gcs" | "azure";
 type FaultAction = "error" | "delay" | "blackhole" | "reset" | "commit_then_drop" | "truncate";
 
 interface FaultRule {
@@ -48,9 +48,15 @@ const s3UpstreamHost = process.env.S3_UPSTREAM_HOST ?? "10.99.0.10";
 const s3UpstreamPort = Number(process.env.S3_UPSTREAM_PORT ?? "7070");
 const ddbUpstreamHost = process.env.DDB_UPSTREAM_HOST ?? "10.99.0.11";
 const ddbUpstreamPort = Number(process.env.DDB_UPSTREAM_PORT ?? "8000");
+const gcsUpstreamHost = process.env.GCS_UPSTREAM_HOST ?? "10.99.0.14";
+const gcsUpstreamPort = Number(process.env.GCS_UPSTREAM_PORT ?? "4443");
+const azureUpstreamHost = process.env.AZURE_UPSTREAM_HOST ?? "10.99.0.15";
+const azureUpstreamPort = Number(process.env.AZURE_UPSTREAM_PORT ?? "10000");
 
 const s3ListenPort = Number(process.env.S3_LISTEN_PORT ?? "7070");
 const ddbListenPort = Number(process.env.DDB_LISTEN_PORT ?? "8000");
+const gcsListenPort = Number(process.env.GCS_LISTEN_PORT ?? "4443");
+const azureListenPort = Number(process.env.AZURE_LISTEN_PORT ?? "10000");
 const controlPort = Number(process.env.CONTROL_PORT ?? "9990");
 
 let rules: FaultRule[] = [];
@@ -61,7 +67,7 @@ function freshStats() {
     proxied: 0,
     faulted: 0,
     committed_and_dropped: 0,
-    by_backend: { s3: 0, dynamodb: 0 } as Record<Backend, number>,
+    by_backend: { s3: 0, dynamodb: 0, gcs: 0, azure: 0 } as Record<Backend, number>,
     by_action: {} as Record<string, number>,
     by_source_ip: {} as Record<string, number>,
   };
@@ -123,7 +129,7 @@ function matchRule(
 }
 
 function sendStorageError(backend: Backend, res: http.ServerResponse, rule: FaultRule) {
-  const status = rule.status ?? (backend === "s3" ? 503 : 500);
+  const status = rule.status ?? (backend === "dynamodb" ? 500 : 503);
   if (backend === "s3") {
     const code = rule.error_code ?? (status === 503 ? "SlowDown" : "InternalError");
     const xml =
@@ -132,6 +138,33 @@ function sendStorageError(backend: Backend, res: http.ServerResponse, rule: Faul
     res.writeHead(status, {
       "content-type": "application/xml",
       "content-length": Buffer.byteLength(xml),
+      "x-jepsen-fault": `error:${code}`,
+    });
+    res.end(xml);
+  } else if (backend === "gcs") {
+    const code = rule.error_code ?? (status === 429 ? "rateLimitExceeded" : "backendError");
+    const body = JSON.stringify({
+      error: {
+        code: status,
+        message: `Injected GCS fault (${code})`,
+        errors: [{ domain: "global", reason: code, message: `Injected GCS fault (${code})` }],
+      },
+    });
+    res.writeHead(status, {
+      "content-type": "application/json",
+      "content-length": Buffer.byteLength(body),
+      "x-jepsen-fault": `error:${code}`,
+    });
+    res.end(body);
+  } else if (backend === "azure") {
+    const code = rule.error_code ?? (status === 503 ? "ServerBusy" : "InternalError");
+    const xml =
+      `<?xml version="1.0" encoding="utf-8"?>` +
+      `<Error><Code>${code}</Code><Message>Injected Azure Blob fault (${code})</Message></Error>`;
+    res.writeHead(status, {
+      "content-type": "application/xml",
+      "content-length": Buffer.byteLength(xml),
+      "x-ms-error-code": code,
       "x-jepsen-fault": `error:${code}`,
     });
     res.end(xml);
@@ -374,6 +407,14 @@ createProxyServer("s3", s3UpstreamHost, s3UpstreamPort).listen(s3ListenPort, "0.
 
 createProxyServer("dynamodb", ddbUpstreamHost, ddbUpstreamPort).listen(ddbListenPort, "0.0.0.0", () => {
   console.log(`Storage chaos proxy DynamoDB listening on :${ddbListenPort} -> ${ddbUpstreamHost}:${ddbUpstreamPort}`);
+});
+
+createProxyServer("gcs", gcsUpstreamHost, gcsUpstreamPort).listen(gcsListenPort, "0.0.0.0", () => {
+  console.log(`Storage chaos proxy GCS listening on :${gcsListenPort} -> ${gcsUpstreamHost}:${gcsUpstreamPort}`);
+});
+
+createProxyServer("azure", azureUpstreamHost, azureUpstreamPort).listen(azureListenPort, "0.0.0.0", () => {
+  console.log(`Storage chaos proxy Azure Blob listening on :${azureListenPort} -> ${azureUpstreamHost}:${azureUpstreamPort}`);
 });
 
 controlServer.listen(controlPort, "0.0.0.0", () => {

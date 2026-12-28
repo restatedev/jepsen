@@ -255,6 +255,8 @@
    "set-mds-ddb"   set-mds/workload-ddb
    "set-vo"        set-vo/workload
    "set-vo-s3"     set-vo/workload-s3
+   "set-vo-gcs"    set-vo/workload-gcs
+   "set-vo-az"     set-vo/workload-az
    "vo-exclusive"  vo-exclusive/workload
    "idem-ingress"  idem-ingress/workload
    "register-mds"  register-mds/workload

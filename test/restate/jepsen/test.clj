@@ -390,7 +390,19 @@
     (is (thrown-with-msg? IllegalArgumentException
                           #"requires disk-fault-fs"
                           (fault/validate-nemesis-compatibility! (assoc opts :nemesis "ebs-pause")
-                                                                 {:uses-backends #{}})))))
+                                                                 {:uses-backends #{}})))
+    (is (thrown-with-msg? IllegalArgumentException
+                          #"requires a workload using GCS"
+                          (fault/validate-nemesis-compatibility! (assoc opts :nemesis "gcs-brownout")
+                                                                 {:uses-backends #{:s3}})))
+    (is (thrown-with-msg? IllegalArgumentException
+                          #"requires a workload using Azure Blob"
+                          (fault/validate-nemesis-compatibility! (assoc opts :nemesis "azure-brownout")
+                                                                 {:uses-backends #{:gcs}})))
+    (is (nil? (fault/validate-nemesis-compatibility! (assoc opts :nemesis "gcs-commit-drop")
+                                                     {:uses-backends #{:gcs}})))
+    (is (nil? (fault/validate-nemesis-compatibility! (assoc opts :nemesis "azure-commit-drop")
+                                                     {:uses-backends #{:azure}})))))
 
 (deftest vo-exclusive-analyzer-test
   (let [good-history [{:process 0 :type :invoke :f :increment :value "a"}

@@ -186,12 +186,18 @@
                                (cond-> {}
                                  access-key-id (assoc :RESTATE_WORKER__SNAPSHOTS__AWS_ACCESS_KEY_ID access-key-id)
                                  secret-access-key (assoc :RESTATE_WORKER__SNAPSHOTS__AWS_SECRET_ACCESS_KEY secret-access-key))))
+            azure-creds (when (contains? (:additional-env test) :AZURE_STORAGE_ENDPOINT)
+                          (let [{:keys [account-name account-key]} (manifest/backend-creds test :azure)]
+                            (cond-> {}
+                              account-name (assoc :AZURE_STORAGE_ACCOUNT_NAME account-name)
+                              account-key (assoc :AZURE_STORAGE_ACCOUNT_KEY account-key))))
             env-map (merge {:RESTATE_DEFAULT_NUM_PARTITIONS (:num-partitions opts)
                             :RESTATE_METADATA_CLIENT__ADDRESSES metadata-addresses
                             :RESTATE_ADVERTISED_ADDRESS (:internal_addr spec)
                             :DO_NOT_TRACK "true"}
                            metadata-creds
                            snapshot-creds
+                           azure-creds
                            (:additional-env test))]
         (info node "Preparing local Docker Restate node" container "in" location "(" mesh-ip ")"
               (if disk-fault? "[disk-fault-fs=on]" "[disk-fault-fs=off]"))

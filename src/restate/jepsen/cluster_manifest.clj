@@ -22,7 +22,7 @@
   (into {}
         (map (fn [[k v]]
                [k (if (map? v)
-                    (dissoc v :access_key_id :secret_access_key)
+                    (dissoc v :access_key_id :secret_access_key :account_key)
                     v)])
              backends)))
 
@@ -50,8 +50,11 @@
     (let [f (io/file path)]
       (when (.exists f)
         (let [cfg (get-in (json/parse-string (slurp f) true) [:backends store-key])]
-          {:access-key-id (:access_key_id cfg)
-           :secret-access-key (:secret_access_key cfg)})))))
+          (cond-> {}
+            (:access_key_id cfg) (assoc :access-key-id (:access_key_id cfg))
+            (:secret_access_key cfg) (assoc :secret-access-key (:secret_access_key cfg))
+            (:account_name cfg) (assoc :account-name (:account_name cfg))
+            (:account_key cfg) (assoc :account-key (:account_key cfg))))))))
 
 (defn local-docker?
   "Returns true when opts reference a local-docker TopologyManifest."
@@ -68,6 +71,8 @@
   [opts manifest]
   (let [s3 (get-in manifest [:backends :s3])
         ddb (get-in manifest [:backends :dynamodb])
+        gcs (get-in manifest [:backends :gcs])
+        azure (get-in manifest [:backends :azure])
         node-ids (mapv :id (:nodes manifest))
         local? (= "local-docker" (:provider manifest))]
     (cond-> (assoc opts
@@ -85,14 +90,23 @@
       (and s3 (nil? (:s3-endpoint-url opts)) (:endpoint s3))
       (assoc :s3-endpoint-url (:endpoint s3))
 
-      (and s3 (nil? (:aws-region opts)) (:region s3))
-      (assoc :aws-region (:region s3))
-
       (and ddb (nil? (:dynamodb-table opts)))
       (assoc :dynamodb-table (:table ddb))
 
       (and ddb (nil? (:dynamodb-endpoint-url opts)) (:endpoint ddb))
       (assoc :dynamodb-endpoint-url (:endpoint ddb))
 
-      (and ddb (nil? (:aws-region opts)) (:region ddb))
-      (assoc :aws-region (:region ddb)))))
+      (and gcs (nil? (:gcs-bucket opts)))
+      (assoc :gcs-bucket (:bucket gcs))
+
+      (and gcs (nil? (:gcs-base-url opts)) (:endpoint gcs))
+      (assoc :gcs-base-url (:endpoint gcs))
+
+      (and azure (nil? (:azure-container opts)))
+      (assoc :azure-container (:container azure))
+
+      (and azure (nil? (:azure-endpoint-url opts)) (:endpoint azure))
+      (assoc :azure-endpoint-url (:endpoint azure))
+
+      (and (or s3 ddb) (nil? (:aws-region opts)))
+      (assoc :aws-region (or (:region s3) (:region ddb))))))
