@@ -86,3 +86,128 @@ run-test workload="set-vo" nemesis="partition-random-node" image="ghcr.io/restat
     --leave-db-running true \
     --time-limit 120 --rate 10 --concurrency 5n --test-count 1 \
     --workload {{workload}} --nemesis {{nemesis}}
+
+# Run lein natively if installed, otherwise transparently via a local Linux runner image
+# (with Linux docker CLI + gnuplot-nox so it works on both Linux and macOS Docker VMs).
+_lein *args:
+  #!/usr/bin/env bash
+  set -euo pipefail
+  if command -v lein >/dev/null 2>&1; then
+    exec lein {{args}}
+  fi
+  RUNNER_IMG="restate-jepsen-runner:local"
+  if ! docker image inspect "${RUNNER_IMG}" >/dev/null 2>&1; then
+    docker build -q -t "${RUNNER_IMG}" local/runner >/dev/null
+  fi
+  DOCKER_SOCK="${DOCKER_HOST:-unix:///var/run/docker.sock}"
+  DOCKER_SOCK="${DOCKER_SOCK#unix://}"
+  mkdir -p "${HOME}/.m2"
+  exec docker run --rm \
+    --network=host \
+    -v "${DOCKER_SOCK}:/var/run/docker.sock" \
+    -v "${HOME}/.m2:/root/.m2" \
+    -v "${PWD}:${PWD}" \
+    -w "${PWD}" \
+    "${RUNNER_IMG}" \
+    lein {{args}}
+
+# Run Clojure unit tests
+unit-test:
+  just _lein test
+
+# Start the local multi-AZ backing stack (VersityGW S3, DynamoDB Local, SDK services) and write local/cluster.json
+local-up:
+  node --experimental-strip-types scripts/local-cluster.mts up
+
+# Reset local Restate node containers while keeping backing stores and SDK services warm
+local-reset:
+  node --experimental-strip-types scripts/local-cluster.mts reset
+
+# Tear down the local backing stack and any local Restate node containers
+local-down:
+  node --experimental-strip-types scripts/local-cluster.mts down
+
+# Run a single Jepsen workload locally against the warm multi-AZ Docker stack
+local-test workload="set-vo" nemesis="partition-random-node" duration="15" image="ghcr.io/restatedev/restate:main" rate="10":
+  #!/usr/bin/env bash
+  set -euo pipefail
+  if [ ! -f local/cluster.json ]; then
+    just local-up
+  fi
+  NODE_ARGS=()
+  while IFS= read -r node_id; do
+    NODE_ARGS+=(--node "${node_id}")
+  done < <(jq -r '.nodes[].id' local/cluster.json)
+  just _lein run test \
+    --cluster-manifest local/cluster.json \
+    "${NODE_ARGS[@]}" \
+    --image "{{image}}" \
+    --workload "{{workload}}" \
+    --nemesis "{{nemesis}}" \
+    --time-limit "{{duration}}" \
+    --rate "{{rate}}" \
+    --concurrency 5n \
+    --num-partitions 1 \
+    --test-count 1
+
+# Run a fast local smoke matrix covering VO, S3 metadata, DDB metadata, and S3 snapshots
+local-smoke duration="15" image="ghcr.io/restatedev/restate:main":
+  #!/usr/bin/env bash
+  set -euo pipefail
+  just local-up
+  for workload in set-vo set-mds-s3 set-mds-ddb set-vo-s3; do
+    echo "=== Local Jepsen smoke: ${workload} (partition-random-node) ==="
+    just local-test "${workload}" partition-random-node "{{duration}}" "{{image}}"
+    grep -q 'Everything looks good' store/current/jepsen.log
+  done
+
+# Run a local FIS-grade fault matrix covering zonal partitions, grey network, S3/DDB brownouts, and EBS pause
+local-fis-smoke duration="15" image="ghcr.io/restatedev/restate:main":
+  #!/usr/bin/env bash
+  set -euo pipefail
+  just local-up
+  for pair in \
+    "set-vo:zonal-partition" \
+    "set-vo:network-grey-failure" \
+    "set-vo:ebs-pause" \
+    "set-mds-s3:s3-brownout" \
+    "set-mds-s3:s3-commit-drop" \
+    "set-mds-ddb:ddb-brownout"; do
+    workload="${pair%%:*}"
+    nemesis="${pair##*:}"
+    echo "=== Local FIS fault test: ${workload} (${nemesis}) ==="
+    just local-test "${workload}" "${nemesis}" "{{duration}}" "{{image}}"
+    grep -q 'Everything looks good' store/current/jepsen.log
+  done
+
+# Run the 4 GCP Hyperdisk outage repro scenarios (internal#206 / restate#5843)
+# Pass extra args like --restate-bin /path/to/restate-server or --restate-env KEY=VAL
+local-hyperdisk-repro image="ghcr.io/restatedev/restate:main" duration="25" interval="8" *extra_args:
+  #!/usr/bin/env bash
+  set -euo pipefail
+  just local-up
+  NODE_ARGS=()
+  while IFS= read -r node_id; do
+    NODE_ARGS+=(--node "${node_id}")
+  done < <(jq -r '.nodes[].id' local/cluster.json)
+  for nemesis in \
+    hyperdisk-leader-stall \
+    hyperdisk-grey-db-stall \
+    hyperdisk-zonal-outage \
+    hyperdisk-staggered-follower; do
+    echo "=== Hyperdisk repro: set-vo (${nemesis}, interval={{interval}}s) ==="
+    just _lein run test \
+      --cluster-manifest local/cluster.json \
+      "${NODE_ARGS[@]}" \
+      --image "{{image}}" \
+      --workload set-vo \
+      --nemesis "${nemesis}" \
+      --nemesis-interval "{{interval}}" \
+      --time-limit "{{duration}}" \
+      --rate 10 \
+      --concurrency 5n \
+      --num-partitions 1 \
+      --test-count 1 \
+      {{extra_args}}
+    grep -q 'Everything looks good' store/current/jepsen.log
+  done

@@ -15,6 +15,7 @@ store/
 .clj-kondo/
 .lsp/
 node-modules/
+node_modules/
 /services/dist
 /services/restate-data/
 nodes.txt
@@ -30,3 +31,8 @@ gcp/terraform.tfstate*
 gcp/*.tfvars
 gcp-credentials.json
 gcp-credentials.*
+
+# Local dev cluster runtime state
+local/cluster.json
+local/cluster-*.json
+local/data/

@@ -1,0 +1,174 @@
+name: Local Jepsen smoke and FIS matrix
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      image:
+        description: "Restate container image to test"
+        required: false
+        default: "ghcr.io/restatedev/restate:main"
+      duration:
+        description: "Per-workload duration in seconds"
+        required: false
+        default: "15"
+
+# Cloud-free workflow: requires no AWS/GCP credentials, IAM roles, OIDC tokens, or EC2 provisioning.
+permissions:
+  contents: read
+
+concurrency:
+  group: jepsen-local-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  local-smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      RESTATE_IMAGE: ${{ inputs.image || 'ghcr.io/restatedev/restate:main' }}
+      TEST_DURATION: ${{ inputs.duration || '15' }}
+    steps:
+      - uses: actions/checkout@v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4.4.0
+        with:
+          node-version: '22'
+      - uses: actions/setup-java@v4.9.1
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: DeLaGuardo/setup-clojure@13.0
+        with:
+          lein: 2.11.2
+      - name: Install host tools and build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gnuplot-nox jq
+          npm ci --prefix services
+          npm run bundle --prefix services
+          lein deps
+          lein test
+      - name: Start local multi-AZ backing stack
+        run: node --experimental-strip-types scripts/local-cluster.mts up
+      - name: Run local multi-AZ smoke matrix
+        run: |
+          NODE_ARGS=()
+          while IFS= read -r node_id; do
+            NODE_ARGS+=(--node "${node_id}")
+          done < <(jq -r '.nodes[].id' local/cluster.json)
+          for workload in set-vo set-mds-s3 set-mds-ddb set-vo-s3; do
+            echo "::group::Local smoke: ${workload} (partition-random-node)"
+            rm -f store/current
+            lein run test \
+              --cluster-manifest local/cluster.json \
+              "${NODE_ARGS[@]}" \
+              --image "${RESTATE_IMAGE}" \
+              --workload "${workload}" \
+              --nemesis partition-random-node \
+              --time-limit "${TEST_DURATION}" \
+              --rate 10 \
+              --concurrency 5n \
+              --num-partitions 1 \
+              --test-count 1
+            grep -q 'Everything looks good' store/current/jepsen.log
+            echo "::endgroup::"
+          done
+      - name: Tear down local backing stack
+        if: always()
+        run: node --experimental-strip-types scripts/local-cluster.mts down
+      - name: Upload test output
+        if: always()
+        uses: actions/upload-artifact@v4.6.2
+        with:
+          name: jepsen-local-smoke
+          path: store
+          retention-days: 7
+
+  local-fis-matrix:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      RESTATE_IMAGE: ${{ inputs.image || 'ghcr.io/restatedev/restate:main' }}
+      TEST_DURATION: ${{ inputs.duration || '15' }}
+    steps:
+      - uses: actions/checkout@v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4.4.0
+        with:
+          node-version: '22'
+      - uses: actions/setup-java@v4.9.1
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: DeLaGuardo/setup-clojure@13.0
+        with:
+          lein: 2.11.2
+      - name: Install host tools and build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gnuplot-nox jq
+          npm ci --prefix services
+          npm run bundle --prefix services
+          lein deps
+      - name: Start local multi-AZ fault plane
+        run: node --experimental-strip-types scripts/local-cluster.mts up
+      - name: Run local FIS-grade fault matrix
+        run: |
+          NODE_ARGS=()
+          while IFS= read -r node_id; do
+            NODE_ARGS+=(--node "${node_id}")
+          done < <(jq -r '.nodes[].id' local/cluster.json)
+          DISK_FAULT_ENABLED="$(jq -r '.fault_plane.disk_fault_enabled' local/cluster.json)"
+          PAIRS=(
+            "set-vo:zonal-partition"
+            "set-vo:network-grey-failure"
+            "vo-exclusive:zonal-partition"
+            "idem-ingress:kill-services"
+            "set-mds-s3:s3-brownout"
+            "set-mds-s3:s3-commit-drop"
+            "set-vo-s3:snapshot-restore-after-trim"
+            "set-mds-ddb:ddb-brownout"
+          )
+          if [ "${DISK_FAULT_ENABLED}" = "true" ]; then
+            PAIRS+=(
+              "set-vo:ebs-pause"
+              "vo-exclusive:clock-skew-forward"
+            )
+          else
+            echo "::notice::Skipping FUSE/fault-tools legs (ebs-pause, clock-skew-forward) because /dev/fuse is unavailable on this runner"
+          fi
+          for pair in "${PAIRS[@]}"; do
+            workload="${pair%%:*}"
+            nemesis="${pair##*:}"
+            echo "::group::Local FIS: ${workload} (${nemesis})"
+            rm -f store/current
+            lein run test \
+              --cluster-manifest local/cluster.json \
+              "${NODE_ARGS[@]}" \
+              --image "${RESTATE_IMAGE}" \
+              --workload "${workload}" \
+              --nemesis "${nemesis}" \
+              --time-limit "${TEST_DURATION}" \
+              --rate 10 \
+              --concurrency 5n \
+              --num-partitions 1 \
+              --test-count 1
+            grep -q 'Everything looks good' store/current/jepsen.log
+            echo "::endgroup::"
+          done
+      - name: Tear down local backing stack
+        if: always()
+        run: node --experimental-strip-types scripts/local-cluster.mts down
+      - name: Upload test output
+        if: always()
+        uses: actions/upload-artifact@v4.6.2
+        with:
+          name: jepsen-local-fis
+          path: store
+          retention-days: 7

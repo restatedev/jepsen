@@ -8,19 +8,26 @@
 ; https://github.com/restatedev/jepsen/blob/main/LICENSE
 
 (ns restate.jepsen.metadata-backend
-  "Positive check that a workload's metadata really lives in the external store it configures.
+  "Positive check that a workload's metadata or snapshots really live in the external store it
+  configures.
 
   A misconfigured metadata client can silently fall back to another store while every
   linearizability check still passes. Workloads that target an external store describe where
-  their key must end up; after the run, the nemesis looks it up directly in that store from a
-  worker node, and the checker fails the test unless the lookup succeeded."
+  their key (or per-partition snapshot latest.json) must end up; after the run, the nemesis
+  looks it up directly in that store, and the checker fails the test unless every expected
+  object exists."
   (:require
+   [cheshire.core :as json]
+   [clojure.java.shell :as sh]
+   [clojure.string :as str]
    [clojure.tools.logging :refer [info]]
    [jepsen
     [checker :as checker]
     [control :as c]
     [generator :as gen]
     [nemesis :as nemesis]]
+   [restate.jepsen.aws-sigv4 :as sigv4]
+   [restate.jepsen.cluster-manifest :as manifest]
    [restate.util :as u]))
 
 (def ^:private verify-f :verify-metadata-backend)
@@ -28,12 +35,18 @@
 (def ^:private script-node-path "/tmp/verify-metadata.sh")
 
 (defn location
-  "A human-readable address of the expected key, e.g. s3://bucket/prefix/key."
-  [{:keys [store bucket table key]}]
+  "A human-readable address of the expected key or prefix, e.g. s3://bucket/prefix/key."
+  [{:keys [store bucket table key prefix]}]
   (case store
     :s3 (str "s3://" bucket "/" key)
+    :s3-snapshot (str "s3://" bucket "/" prefix)
     :gcs (str "gs://" bucket "/" key)
     :dynamodb (str "dynamodb://" table "/" key)))
+
+(defn snapshot-latest-keys
+  "Returns the expected S3 keys for every partition's published latest.json snapshot manifest."
+  [{:keys [prefix num-partitions]}]
+  (mapv #(str prefix % "/latest.json") (range (or num-partitions 1))))
 
 (defn- script-args [{:keys [store bucket table key credentials-file]}]
   (case store
@@ -46,8 +59,148 @@
    (c/upload script-local-path script-node-path)
    (apply c/exec :bash script-node-path (script-args backend))))
 
+(defn- check-snapshot-cli-output! [output]
+  (when (re-find #"(?i)(failed|error|unable to create)" (or output ""))
+    (throw (ex-info (str "restatectl snapshot creation reported failure: " (str/trim output))
+                    {:output output}))))
+
+(defn trigger-snapshot!
+  "Triggers an explicit partition snapshot on the cluster so short runs deterministically
+  exercise snapshot creation rather than waiting for Restate's randomized 30-59s timer."
+  [test node]
+  (if (manifest/local-docker? test)
+    (let [container (:container_name (manifest/node-spec test node))
+          {:keys [exit out err]} (sh/sh "docker" "exec" container "restatectl"
+                                        "snapshots" "create-snapshot" "--yes" "--trim-log")
+          combined (str out "\n" err)]
+      (when-not (zero? exit)
+        (throw (ex-info (str "restatectl snapshots create-snapshot failed: " (str/trim combined))
+                        {:exit exit :out out :err err})))
+      (check-snapshot-cli-output! combined)
+      (info "Triggered snapshot via" container ":" (str/trim out)))
+    (let [out (c/on-nodes test [node]
+                          (fn [_test _node]
+                            (c/su (u/restatectl :snapshots :create-snapshot :--yes :--trim-log))))]
+      (check-snapshot-cli-output! (str (get out node)))
+      out)))
+
+(defn- verify-snapshot-manifest-direct!
+  "Validates a partition's latest.json AND every referenced snapshot metadata.json and SST
+  file in S3 so a dangling latest.json manifest (e.g. from commit-drop) always fails."
+  [s3-opts latest-key]
+  (let [latest-res (sigv4/s3-get-object (assoc s3-opts :key latest-key))]
+    (if-not (:found? latest-res)
+      {:found? false :key latest-key :error (:error latest-res)}
+      (let [latest (json/parse-string (:body latest-res) true)
+            snap-path (:path latest)
+            part-dir (str/replace latest-key #"/latest\.json$" "")]
+        (if (str/blank? snap-path)
+          {:found? false :key latest-key :error (str latest-key " missing :path field")}
+          (let [meta-key (str part-dir "/" snap-path "/metadata.json")
+                meta-res (sigv4/s3-get-object (assoc s3-opts :key meta-key))]
+            (if-not (:found? meta-res)
+              {:found? false :key meta-key
+               :error (str "dangling snapshot manifest " latest-key " -> missing " meta-key)}
+              (let [meta-doc (json/parse-string (:body meta-res) true)
+                    file-keys (mapv (fn [f]
+                                      (str part-dir "/" snap-path "/"
+                                           (str/replace (str (:name f)) #"^/+" "")))
+                                    (:files meta-doc))
+                    missing-files (->> file-keys
+                                       (remove #(:found? (sigv4/s3-object-exists? (assoc s3-opts :key %))))
+                                       vec)]
+                (cond
+                  (empty? file-keys)
+                  {:found? false :key meta-key
+                   :error (str "snapshot metadata " meta-key " lists zero SST files")}
+
+                  (seq missing-files)
+                  {:found? false :key latest-key
+                   :error (str "dangling snapshot " snap-path " missing SST file(s): "
+                               (str/join ", " missing-files))}
+
+                  :else
+                  {:found? true
+                   :key latest-key
+                   :snapshot-id (:snapshot_id latest)
+                   :verified-files (cons meta-key file-keys)})))))))))
+
+(defn verify-snapshot-manifest-if-present!
+  "Immediately checks any published latest.json -> metadata.json -> *.sst chain during a
+  fault window (e.g., right after snapshot-latest-commit-drop) before a later periodic
+  snapshot could overwrite a dangling manifest. Returns {:checked? false} if no latest.json
+  was published yet, or {:checked? true :valid? bool ...} when present."
+  [test]
+  (let [backend (:metadata-backend test)
+        cfg (get-in test [:cluster-manifest :backends :s3])]
+    (if (and (= :s3-snapshot (:store backend)) (:direct_endpoint cfg))
+      (let [{:keys [access-key-id secret-access-key]} (manifest/backend-creds test :s3)
+            s3-opts {:endpoint (:direct_endpoint cfg)
+                     :region (:region cfg "us-east-1")
+                     :access-key-id access-key-id
+                     :secret-access-key secret-access-key
+                     :bucket (:bucket backend)}
+            present-keys (filter #(:found? (sigv4/s3-object-exists? (assoc s3-opts :key %)))
+                                 (snapshot-latest-keys backend))]
+        (if (empty? present-keys)
+          {:checked? false :valid? true}
+          (let [results (mapv #(verify-snapshot-manifest-direct! s3-opts %) present-keys)
+                failed (filter (complement :found?) results)]
+            {:checked? true
+             :valid? (empty? failed)
+             :verified-snapshots (mapv :snapshot-id results)
+             :errors (mapv :error failed)})))
+      {:checked? false :valid? true})))
+
+(defn- direct-lookup!
+  "Verifies the key or every partition's latest.json (plus referenced metadata.json & SSTs)
+  directly from the test driver host against a manifest backend's direct_endpoint, reading
+  credentials on-demand from disk. Never overwrites an existing latest.json before checking it."
+  [test node backend]
+  (let [store (:store backend)
+        cfg-key (if (= :s3-snapshot store) :s3 store)
+        cfg (get-in test [:cluster-manifest :backends cfg-key])]
+    (when-let [endpoint (:direct_endpoint cfg)]
+      (let [{:keys [access-key-id secret-access-key]} (manifest/backend-creds test cfg-key)
+            region (:region cfg "us-east-1")]
+        (case store
+          :s3 (sigv4/s3-object-exists?
+               {:endpoint endpoint
+                :region region
+                :access-key-id access-key-id
+                :secret-access-key secret-access-key
+                :bucket (:bucket backend)
+                :key (:key backend)})
+          :s3-snapshot (let [s3-opts {:endpoint endpoint
+                                      :region region
+                                      :access-key-id access-key-id
+                                      :secret-access-key secret-access-key
+                                      :bucket (:bucket backend)}
+                             keys (snapshot-latest-keys backend)
+                             any-existing? (some #(:found? (sigv4/s3-object-exists? (assoc s3-opts :key %))) keys)]
+                         ;; Do NOT overwrite an existing latest.json (e.g., created during a commit-drop
+                         ;; fault window) before verifying it; only trigger a snapshot if none exists yet.
+                         (when-not any-existing?
+                           (trigger-snapshot! test node))
+                         (let [results (mapv #(verify-snapshot-manifest-direct! s3-opts %) keys)
+                               failed (filter (complement :found?) results)]
+                           (if (empty? failed)
+                             {:found? true
+                              :verified-keys keys
+                              :verified-snapshots (mapv :snapshot-id results)}
+                             {:found? false
+                              :error (str/join "; " (map :error failed))})))
+          :dynamodb (sigv4/dynamodb-item-exists?
+                     {:endpoint endpoint
+                      :region region
+                      :access-key-id access-key-id
+                      :secret-access-key secret-access-key
+                      :table (:table backend)
+                      :key (:key backend)})
+          nil)))))
+
 (defn verifying-nemesis
-  "Wraps a nemesis so that it also handles the final lookup of the expected key."
+  "Wraps a nemesis so that it also handles the final lookup of the expected key or snapshot."
   [base backend]
   (nemesis/compose
    {#{:start :stop} base
@@ -57,8 +210,21 @@
       (invoke! [_this test op]
         (let [node (first (:nodes test))
               result (try
-                       (c/on-nodes test [node] (fn [_test _node] (lookup! backend)))
-                       {:found? true}
+                       (or (direct-lookup! test node backend)
+                           (if (= :s3-snapshot (:store backend))
+                             (do
+                               (trigger-snapshot! test node)
+                               (let [keys (snapshot-latest-keys backend)]
+                                 (doseq [k keys]
+                                   (c/on-nodes test [node]
+                                               (fn [_test _node]
+                                                 (lookup! {:store :s3
+                                                           :bucket (:bucket backend)
+                                                           :key k}))))
+                                 {:found? true :verified-keys keys}))
+                             (do
+                               (c/on-nodes test [node] (fn [_test _node] (lookup! backend)))
+                               {:found? true})))
                        (catch Exception e
                          {:found? false
                           :error (or (:err (ex-data e)) (.getMessage e))}))]
@@ -71,7 +237,7 @@
   (gen/nemesis {:type :info, :f verify-f}))
 
 (defn checker
-  "Valid only if the final lookup found the expected key."
+  "Valid only if the final lookup found the expected key or every partition's latest.json."
   [backend]
   (reify checker/Checker
     (check [_this _test history _opts]
@@ -84,5 +250,6 @@
         (merge {:location (location backend)}
                (cond
                  (nil? result) {:valid? false, :error "the expected key was never looked up"}
-                 (:found? result) {:valid? true}
+                 (:found? result) (cond-> {:valid? true}
+                                    (:verified-keys result) (assoc :verified-keys (:verified-keys result)))
                  :else {:valid? false, :error (:error result)}))))))
