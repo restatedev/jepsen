@@ -53,6 +53,7 @@ services:
       GCS_LISTEN_PORT: "4443"
       AZURE_LISTEN_PORT: "10000"
       CONTROL_PORT: "9990"
+      JEPSEN_SOURCE_HASH: ${JEPSEN_STORAGE_PROXY_HASH:-dev}
     command: ["node", "--experimental-strip-types", "/opt/storage-proxy/server.mts"]
     volumes:
       - ./fault-plane/storage-proxy:/opt/storage-proxy:ro
@@ -72,6 +73,7 @@ services:
     container_name: ${JEPSEN_LOCAL_CLUSTER_ID:-restate-jepsen-local}-gcs
     environment:
       GCS_PORT: "4443"
+      JEPSEN_SOURCE_HASH: ${JEPSEN_GCS_EMULATOR_HASH:-dev}
     command: ["node", "--experimental-strip-types", "/opt/gcs-emulator/server.mts"]
     volumes:
       - ./fault-plane/gcs-emulator:/opt/gcs-emulator:ro
@@ -105,6 +107,7 @@ services:
     working_dir: /opt/services
     environment:
       WITNESS_URL: http://${JEPSEN_MESH_PREFIX:-10.99}.0.13:9090
+      JEPSEN_SOURCE_HASH: ${JEPSEN_SERVICES_HASH:-dev}
     command: ["node", "/opt/services/services.js"]
     volumes:
       - ../services/dist:/opt/services:ro
@@ -121,6 +124,7 @@ services:
     container_name: ${JEPSEN_LOCAL_CLUSTER_ID:-restate-jepsen-local}-witness
     environment:
       WITNESS_PORT: "9090"
+      JEPSEN_SOURCE_HASH: ${JEPSEN_WITNESS_HASH:-dev}
     command: ["node", "--experimental-strip-types", "/opt/witness/server.mts"]
     volumes:
       - ./fault-plane/witness:/opt/witness:ro

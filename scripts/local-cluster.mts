@@ -601,13 +601,31 @@ function removeRestateContainers() {
   }
 }
 
+function sourceDigest(filePath: string, includeInode = false): string {
+  if (!existsSync(filePath)) return "missing";
+  const digest = createHash("sha256").update(readFileSync(filePath)).digest("hex").slice(0, 16);
+  return includeInode ? `${digest}-${statSync(filePath).ino}` : digest;
+}
+
+function composeEnv(): NodeJS.ProcessEnv {
+  return {
+    ...process.env,
+    JEPSEN_MESH_PREFIX: meshPrefix,
+    // Include inode for services.js because `npm run bundle` removes & recreates services/dist/.
+    JEPSEN_SERVICES_HASH: sourceDigest(join(repoRoot, "services", "dist", "services.js"), true),
+    JEPSEN_STORAGE_PROXY_HASH: sourceDigest(join(repoRoot, "local", "fault-plane", "storage-proxy", "server.mts")),
+    JEPSEN_GCS_EMULATOR_HASH: sourceDigest(join(repoRoot, "local", "fault-plane", "gcs-emulator", "server.mts")),
+    JEPSEN_WITNESS_HASH: sourceDigest(join(repoRoot, "local", "fault-plane", "witness", "server.mts")),
+  };
+}
+
 async function up() {
   enableDiskFault = detectDaemonFuse();
   ensureServicesBundle();
   ensureFaultPlaneImages();
   execFileSync("docker", ["compose", "-p", clusterId, "-f", composeFile, "up", "-d"], {
     cwd: repoRoot,
-    env: { ...process.env, JEPSEN_MESH_PREFIX: meshPrefix },
+    env: composeEnv(),
     stdio: "inherit",
   });
   // Ensure the mgmt network exists even though compose only attaches services to mesh.
@@ -677,7 +695,7 @@ function down() {
   removeRestateContainers();
   execFileSync("docker", ["compose", "-p", clusterId, "-f", composeFile, "down", "-v", "--remove-orphans"], {
     cwd: repoRoot,
-    env: { ...process.env, JEPSEN_MESH_PREFIX: meshPrefix },
+    env: composeEnv(),
     stdio: "inherit",
   });
   runDocker(["network", "rm", mgmtNetwork], true);

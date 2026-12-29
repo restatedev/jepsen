@@ -794,14 +794,18 @@
 (defn hyperdisk-staggered-follower-nemesis
   "Reproduces the staggered leader + follower Hyperdisk stall scenario (can_take_over review #2):
   pauses /restate-data on partition 0's active leader at t=0 and on an active follower 2s later,
-  joining the stagger future before healing and requiring per-target blocked-I/O telemetry."
+  joining the stagger future before healing and requiring per-target blocked-I/O telemetry.
+  Records :clipped-before-stagger? when :stop arrives before the 2s stagger fires so a trailing
+  cycle clipped by --time-limit does not fail a run that already completed a full staggered cycle."
   []
   (let [cancelled (atom false)
+        stagger-applied (atom false)
         stagger-err (atom nil)
         stagger-fut (atom nil)]
     (stateful-nemesis
      (fn [test]
        (reset! cancelled false)
+       (reset! stagger-applied false)
        (reset! stagger-err nil)
        (let [{:keys [leader followers]} (partition-0-roles test)
              follower (first followers)
@@ -820,6 +824,7 @@
                          (recur (- remaining 50))))
                      (when-not @cancelled
                        (disk-fault! test follower "pause")
+                       (reset! stagger-applied true)
                        (info "Staggered follower Hyperdisk pause applied on" follower))
                      (catch Throwable e
                        (reset! stagger-err e)
@@ -840,6 +845,7 @@
        (let [targets (:nodes state)
              leader-before (:leader-before state)
              follower (:staggered-follower state)
+             clipped? (not @stagger-applied)
              leader-after-stall (current-partition-0-leader test targets)]
          (reset-all-disk-faults! test {:strict? true})
          (let [per-node (into {} (map (fn [n]
@@ -850,6 +856,7 @@
            (merge {:healed (:fault state)
                    :leader-before leader-before
                    :staggered-follower follower
+                   :clipped-before-stagger? clipped?
                    :leader-at-end-of-stall leader-after-stall
                    :failover-occurred? (and (some? leader-after-stall) (not= leader-before leader-after-stall))
                    :moved-to-stalled-follower? (= follower leader-after-stall)
@@ -1480,6 +1487,11 @@
       (#{:ebs-pause :hyperdisk-leader-stall :hyperdisk-zonal-outage :hyperdisk-staggered-follower} fault)
       (let [per-node (:per-node-deltas stop-val)
             targets (:nodes start-val)
+            clipped-stagger? (and (= :hyperdisk-staggered-follower fault)
+                                  (true? (:clipped-before-stagger? stop-val)))
+            required-targets (if clipped-stagger?
+                               (filterv some? [(or (:leader-before start-val) (first targets))])
+                               targets)
             hyperdisk? (#{:hyperdisk-leader-stall :hyperdisk-zonal-outage :hyperdisk-staggered-follower} fault)]
         (cond-> []
           (not (pos? (:paused-ops-delta stop-val 0)))
@@ -1488,10 +1500,10 @@
           (conj (str fault " measured 0ms blocked time"))
           (pos? (:in-flight-paused stop-val 0))
           (conj (str fault " left " (:in-flight-paused stop-val) " operations stuck after heal"))
-          (and hyperdisk? (seq targets) (not (map? per-node)))
-          (conj (str fault " missing :per-node-deltas for targets " (pr-str targets)))
-          (and (map? per-node) (seq targets))
-          (into (for [n targets
+          (and hyperdisk? (seq required-targets) (not (map? per-node)))
+          (conj (str fault " missing :per-node-deltas for targets " (pr-str required-targets)))
+          (and (map? per-node) (seq required-targets))
+          (into (for [n required-targets
                       :let [d (get per-node n)]
                       :when (or (nil? d)
                                 (not (pos? (:paused-ops-delta d 0)))
@@ -1585,7 +1597,7 @@
           {:valid? false
            :description "Nemesis raised unhandled exception(s) during fault injection or healing"
            :exceptions (mapv #(select-keys % [:f :exception :error :value]) exceptions)}
-          (let [{:keys [active cycles issues]}
+          (let [{:keys [active cycles issues staggered-cycles full-staggered-cycles]}
                 (reduce
                  (fn [{:keys [active cycles issues] :as acc} op]
                    (let [v (:value op)]
@@ -1617,11 +1629,17 @@
                              (update :issues conj (str "invalid heal value " (pr-str v) " for active fault " (pr-str active))))
 
                          (and (map? active) (contains? active :fault))
-                         (let [cycle-issues (fis-fault-issues active v)]
-                           (-> acc
-                               (assoc :active nil)
-                               (update :cycles inc)
-                               (update :issues into cycle-issues)))
+                         (let [cycle-issues (fis-fault-issues active v)
+                               staggered? (= :hyperdisk-staggered-follower (:fault active))
+                               full-staggered? (and staggered?
+                                                    (not (true? (:clipped-before-stagger? v)))
+                                                    (empty? cycle-issues))]
+                           (cond-> (-> acc
+                                       (assoc :active nil)
+                                       (update :cycles inc)
+                                       (update :issues into cycle-issues))
+                             staggered? (update :staggered-cycles inc)
+                             full-staggered? (update :full-staggered-cycles inc)))
 
                          :else
                          ;; Legacy Jepsen nemeses (node-start-stopper / partition-random-node)
@@ -1634,11 +1652,13 @@
                                (assoc :active nil)
                                (update :cycles inc)
                                (update :issues into legacy-issues)))))))
-                 {:active nil :cycles 0 :issues []}
+                 {:active nil :cycles 0 :issues [] :staggered-cycles 0 :full-staggered-cycles 0}
                  lifecycle-ops)
                 final-issues (cond-> issues
                                (some? active) (conj (str "unhealed fault at end of test: " (pr-str active)))
-                               (zero? cycles) (conj "zero completed nemesis fault cycles"))]
+                               (zero? cycles) (conj "zero completed nemesis fault cycles")
+                               (and (pos? staggered-cycles) (zero? full-staggered-cycles))
+                               (conj "hyperdisk-staggered-follower never completed a full cycle with both leader and follower paused"))]
             (if (seq final-issues)
               {:valid? false
                :description "Fault injection failed chronological coverage verification"

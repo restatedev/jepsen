@@ -664,4 +664,19 @@
       (is (false? (:valid? (check [{:process :nemesis :type :info :f :start :value {:fault :wal-bitflip-logstore :nodes ["n1"] :action "BITFLIP"}}
                                    {:process :nemesis :type :info :f :stop :value {:healed :wal-bitflip-logstore :verified-healed? false}}]))))
       (is (false? (:valid? (check [{:process :nemesis :type :info :f :start :value {:fault :hyperdisk-leader-stall :nodes ["n1"]}}
-                                   {:process :nemesis :type :info :f :stop :value {:healed :hyperdisk-leader-stall :paused-ops-delta 2 :blocked-ms-delta 5000 :in-flight-paused 0}}])))))))
+                                   {:process :nemesis :type :info :f :stop :value {:healed :hyperdisk-leader-stall :paused-ops-delta 2 :blocked-ms-delta 5000 :in-flight-paused 0}}]))))
+      (testing "clipped trailing hyperdisk-staggered-follower cycle passes after a full cycle, fails if no full cycle ran"
+        (let [full-start {:process :nemesis :type :info :f :start
+                          :value {:fault :hyperdisk-staggered-follower :nodes ["n1" "n2"] :leader-before "n1" :staggered-follower "n2"}}
+              full-stop {:process :nemesis :type :info :f :stop
+                         :value {:healed :hyperdisk-staggered-follower :paused-ops-delta 2 :blocked-ms-delta 5000 :in-flight-paused 0
+                                 :clipped-before-stagger? false
+                                 :per-node-deltas {"n1" {:paused-ops-delta 1 :blocked-ms-delta 3000}
+                                                   "n2" {:paused-ops-delta 1 :blocked-ms-delta 2000}}}}
+              clipped-stop {:process :nemesis :type :info :f :stop
+                            :value {:healed :hyperdisk-staggered-follower :paused-ops-delta 1 :blocked-ms-delta 500 :in-flight-paused 0
+                                    :clipped-before-stagger? true
+                                    :per-node-deltas {"n1" {:paused-ops-delta 1 :blocked-ms-delta 500}
+                                                      "n2" {:paused-ops-delta 0 :blocked-ms-delta 0}}}}]
+          (is (true? (:valid? (check [full-start full-stop full-start clipped-stop]))))
+          (is (false? (:valid? (check [full-start clipped-stop])))))))))

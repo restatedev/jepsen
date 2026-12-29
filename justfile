@@ -188,7 +188,7 @@ local-fis-smoke duration="15" image="ghcr.io/restatedev/restate:main":
 
 # Run the 4 GCP Hyperdisk outage repro scenarios (internal#206 / restate#5843)
 # Pass extra args like --restate-bin /path/to/restate-server or --restate-env KEY=VAL
-local-hyperdisk-repro image="ghcr.io/restatedev/restate:main" duration="25" interval="8" *extra_args:
+local-hyperdisk-repro image="ghcr.io/restatedev/restate:main" duration="24" interval="8" *extra_args:
   #!/usr/bin/env bash
   set -euo pipefail
   CLUSTER_ID="${JEPSEN_LOCAL_CLUSTER_ID:-restate-jepsen-local}"
