@@ -120,7 +120,37 @@
                       :else acc)))
                 {:invokes {} :open {}}
                 (map-indexed vector history))
-        ;; Collect completed observations: {:invoke-idx i :complete-idx c :f f :obs-min :obs-max}
+        ;; Track which increment invocations definitely failed so they never inflate causal bounds.
+        failed-inc-invokes
+        (loop [i 0 open {} failed #{}]
+          (if (>= i (count history))
+            failed
+            (let [op (nth history i)
+                  p (:process op)]
+              (cond
+                (and (= :invoke (:type op)) (= :increment (:f op)))
+                (recur (inc i) (assoc open p i) failed)
+
+                (and (= :fail (:type op)) (= :increment (:f op)))
+                (if-let [inv-i (get open p)]
+                  (recur (inc i) (dissoc open p) (conj failed inv-i))
+                  (recur (inc i) open failed))
+
+                (and (#{:ok :info} (:type op)) (= :increment (:f op)))
+                (recur (inc i) (dissoc open p) failed)
+
+                :else
+                (recur (inc i) open failed)))))
+        ;; Indices of non-definitely-failed :increment invocations in chronological order.
+        possible-inc-invoke-idxs
+        (->> (map-indexed vector history)
+             (keep (fn [[idx op]]
+                     (when (and (= :invoke (:type op))
+                                (= :increment (:f op))
+                                (not (contains? failed-inc-invokes idx)))
+                       idx)))
+             vec)
+        ;; Collect completed observations: {:invoke-idx i :complete-idx c :f f ...}
         obs (->> (map-indexed vector history)
                  (keep (fn [[c-idx op]]
                          (when (= :ok (:type op))
@@ -128,20 +158,22 @@
                              (case (:f op)
                                :increment
                                (let [{:keys [before after]} (:value op)]
-                                 (when (and (number? before) (number? after))
+                                 (when (and (integer? before) (integer? after) (not (neg? before)))
                                    {:invoke-idx inv-idx :complete-idx c-idx :f :increment
                                     :before before :after after :op op}))
                                :read
-                               (when (number? (:value op))
+                               (when (and (integer? (:value op)) (not (neg? (:value op))))
                                  {:invoke-idx inv-idx :complete-idx c-idx :f :read
                                   :val (:value op) :op op})
                                nil)))))
                  vec)
-        total-inc-invokes (count (filter #(and (= :invoke (:type %)) (= :increment (:f %))) history))
+        total-inc-invokes (count possible-inc-invoke-idxs)
         max-observed (if (seq obs)
                        (apply max (map #(or (:after %) (:val %) 0) obs))
                        0)
-        ;; Check every completed op against the highest value completed BEFORE its invocation.
+        ;; Check every completed op against:
+        ;; 1) the highest value completed BEFORE its invocation (real-time monotonicity)
+        ;; 2) the causal upper bound: # of non-failed increments invoked before its completion
         regressions
         (for [cur obs
               :let [prior-max (->> obs
@@ -154,10 +186,19 @@
            :observed observed
            :prior-completed-max prior-max
            :complete-idx (:complete-idx cur)})
-        impossible-jump? (and (pos? total-inc-invokes)
-                              (> max-observed total-inc-invokes))]
+        causal-upper-bound-violations
+        (for [cur obs
+              :let [c-idx (:complete-idx cur)
+                    observed-max (if (= :increment (:f cur)) (:after cur) (:val cur))
+                    max-possible (count (take-while #(< % c-idx) possible-inc-invoke-idxs))]
+              :when (> observed-max max-possible)]
+          {:op-type (:f cur)
+           :observed observed-max
+           :causal-upper-bound max-possible
+           :complete-idx c-idx})]
     {:regressions (vec regressions)
-     :impossible-jump? impossible-jump?
+     :impossible-jump? (boolean (seq causal-upper-bound-violations))
+     :causal-upper-bound-violations (vec causal-upper-bound-violations)
      :max-observed max-observed
      :total-increment-invokes total-inc-invokes}))
 
@@ -168,10 +209,15 @@
         ok-reads (filter #(and (= :ok (:type %)) (= :read (:f %))) history)
         bad-step (filter (fn [op]
                            (let [{:keys [before after]} (:value op)]
-                             (or (not (number? before))
-                                 (not (number? after))
+                             (or (not (integer? before))
+                                 (not (integer? after))
+                                 (neg? before)
                                  (not= after (inc before)))))
                          ok-incs)
+        bad-reads (filter (fn [op]
+                            (let [v (:value op)]
+                              (or (not (integer? v)) (neg? v))))
+                          ok-reads)
         after-vals (map #(get-in % [:value :after]) ok-incs)
         dup-seqs (->> (frequencies after-vals)
                       (filter (fn [[_ cnt]] (> cnt 1)))
@@ -180,10 +226,16 @@
         final-read-seq (when (seq ok-reads) (:value (last ok-reads)))
         lost-ack? (and (pos? max-ack-seq)
                        (or (nil? final-read-seq)
+                           (not (integer? final-read-seq))
                            (< final-read-seq max-ack-seq)))
-        {:keys [regressions impossible-jump? max-observed total-increment-invokes]}
+        {:keys [regressions impossible-jump? causal-upper-bound-violations max-observed total-increment-invokes]}
         (linearizable-monotonic-violations history)
-        overlaps (vec (:overlaps witness-report))
+        all-overlaps (vec (:overlaps witness-report))
+        ;; Cross-invocation overlaps violate Virtual Object single-writer exclusivity.
+        ;; Same-invocation overlaps (a retried attempt overlapping a still-unwinding old attempt)
+        ;; are reported separately as diagnostic evidence rather than mislabeled as dual-leader.
+        cross-invocation-overlaps (vec (remove #(true? (:same_invocation %)) all-overlaps))
+        same-invocation-overlaps (vec (filter #(true? (:same_invocation %)) all-overlaps))
         total-enters (:total_enters witness-report 0)
         errors (cond-> []
                  (nil? witness-report)
@@ -192,14 +244,19 @@
                  (and witness-report (<= total-enters 0))
                  (conj :witness-observed-zero-enters)
 
-                 (seq overlaps)
-                 (conj {:error :concurrent-vo-overlap :count (count overlaps) :sample (take 5 overlaps)})
+                 (seq cross-invocation-overlaps)
+                 (conj {:error :concurrent-vo-overlap
+                        :count (count cross-invocation-overlaps)
+                        :sample (take 5 cross-invocation-overlaps)})
 
                  (empty? ok-incs)
                  (conj :no-acknowledged-increments)
 
                  (seq bad-step)
                  (conj {:error :non-unit-increment :count (count bad-step)})
+
+                 (seq bad-reads)
+                 (conj {:error :invalid-read-value :count (count bad-reads)})
 
                  (seq dup-seqs)
                  (conj {:error :duplicate-acknowledged-seq :duplicates dup-seqs})
@@ -210,7 +267,8 @@
                  impossible-jump?
                  (conj {:error :impossible-sequence-jump
                         :max-observed max-observed
-                        :total-increment-invokes total-increment-invokes})
+                        :total-increment-invokes total-increment-invokes
+                        :sample (take 5 causal-upper-bound-violations)})
 
                  lost-ack?
                  (conj {:error :lost-acknowledged-increment
@@ -218,13 +276,14 @@
                         :final-read-seq final-read-seq}))]
     {:valid? (empty? errors)
      :acknowledged-increments (count ok-incs)
+     :same-invocation-overlaps same-invocation-overlaps
      :ok-reads (count ok-reads)
      :max-acknowledged-seq max-ack-seq
      :final-read-seq final-read-seq
      :monotonic-regressions regressions
      :witness-total-enters total-enters
      :witness-total-exits (:total_exits witness-report 0)
-     :witness-overlaps overlaps
+     :witness-overlaps cross-invocation-overlaps
      :duplicate-seqs dup-seqs
      :errors errors}))
 

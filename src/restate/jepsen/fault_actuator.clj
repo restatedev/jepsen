@@ -106,17 +106,21 @@
         container (:container_name spec)
         net-agent (:net_agent_container spec)
         net-agent-img (get-in m [:fault_plane :net_agent_image])
-        cluster-id (:cluster_id m "restate-jepsen-local")]
+        cluster-id (:cluster_id m "restate-jepsen-local")
+        mesh-prefix (when-let [ip (:mesh_ip spec)]
+                      (str (str/join "." (take 2 (str/split ip #"\."))) "."))]
     (when (and net-agent net-agent-img)
       (docker-try "rm" "-f" net-agent)
-      (docker! "run" "-d"
-               "--name" net-agent
-               "--label" (str "restate.jepsen.cluster=" cluster-id)
-               "--label" "restate.jepsen.role=net-agent"
-               "--label" (str "restate.jepsen.zone=" (:zone spec))
-               "--network" (str "container:" container)
-               "--cap-add" "NET_ADMIN"
-               net-agent-img))))
+      (apply docker!
+             (cond-> ["run" "-d"
+                      "--name" net-agent
+                      "--label" (str "restate.jepsen.cluster=" cluster-id)
+                      "--label" "restate.jepsen.role=net-agent"
+                      "--label" (str "restate.jepsen.zone=" (:zone spec))
+                      "--network" (str "container:" container)
+                      "--cap-add" "NET_ADMIN"]
+               mesh-prefix (into ["-e" (str "MESH_PREFIX=" mesh-prefix)])
+               true (conj net-agent-img))))))
 
 (defn net-fault!
   "Invokes net-fault inside a node's net-agent sidecar."
@@ -269,7 +273,9 @@
 ;; --- Helpers for building clean start/stop FIS nemeses ---
 
 (defn- stateful-nemesis
-  "Constructs a Jepsen nemesis that pairs each :start with verified cleanup on :stop."
+  "Constructs a Jepsen nemesis that pairs each :start with verified cleanup on :stop,
+  cleaning up partial injections on failed starts and running fault-specific stop cleanup
+  on teardown when a fault is still active."
   [start-fn stop-fn]
   (let [active (atom nil)]
     (reify nemesis/Nemesis
@@ -283,7 +289,12 @@
           :start
           (if @active
             (assoc op :value {:already-active @active})
-            (let [state (start-fn test)]
+            (let [state (try
+                          (start-fn test)
+                          (catch Throwable e
+                            ;; Best-effort cleanup of any partial fault injection before failing.
+                            (try (heal-all! test {:strict? false}) (catch Throwable _))
+                            (throw e)))]
               (reset! active state)
               (info "Fault injected:" state)
               (assoc op :value state)))
@@ -304,7 +315,9 @@
               (heal-all! test {:strict? false})
               (assoc op :value {:healed :noop})))))
       (teardown! [_this test]
-        (reset! active nil)
+        (when-let [state @active]
+          (reset! active nil)
+          (try (stop-fn test state) (catch Throwable _)))
         (heal-all! test {:strict? false})))))
 
 (defn zones-map [test]
@@ -640,16 +653,18 @@
        vec))
 
 (defn query-partition-processors
-  "Queries `restatectl partitions list` from a healthy node in the cluster."
-  [test preferred-nodes]
-  (let [candidates (concat preferred-nodes (:nodes test))]
-    (some (fn [node]
-            (when-let [container (:container_name (manifest/node-spec test node))]
-              (let [{:keys [exit out]} (docker-try "exec" container "restatectl" "partitions" "list")]
-                (when (zero? exit)
-                  (let [rows (parse-partition-processors out)]
-                    (when (seq rows) rows))))))
-          candidates)))
+  "Queries `restatectl partitions list` from a healthy node in the cluster.
+  When `strict-nodes?` is true, queries only `preferred-nodes` (never falling back to excluded/stalled nodes)."
+  ([test preferred-nodes] (query-partition-processors test preferred-nodes false))
+  ([test preferred-nodes strict-nodes?]
+   (let [candidates (if strict-nodes? preferred-nodes (concat preferred-nodes (:nodes test)))]
+     (some (fn [node]
+             (when-let [container (:container_name (manifest/node-spec test node))]
+               (let [{:keys [exit out]} (docker-try "exec" container "restatectl" "partitions" "list")]
+                 (when (zero? exit)
+                   (let [rows (parse-partition-processors out)]
+                     (when (seq rows) rows))))))
+           candidates))))
 
 (defn- partition-0-roles
   "Returns active partition 0 {:leader \"nX\" :followers [\"nY\" ...]}, failing loudly if
@@ -668,7 +683,7 @@
 
 (defn- current-partition-0-leader [test exclude-nodes]
   (let [healthy (vec (remove (set exclude-nodes) (:nodes test)))
-        rows (->> (query-partition-processors test healthy)
+        rows (->> (query-partition-processors test healthy true)
                   (filter #(and (= 0 (:partition %))
                                 (= "Active" (:status %)))))]
     (:node (first (filter #(= "Leader" (:mode %)) rows)))))
@@ -1075,8 +1090,20 @@
        ;; the exact un-fsynced writes genuinely lost in RAM at power loss.
        (doseq [c containers]
          (docker-try "exec" c "sh" "-c" "kill -9 $(cat /run/disk-fault/pid) 2>/dev/null || true"))
-       (apply docker! "kill" "-s" "KILL" containers)
-       (let [post-kill (into {} (map (fn [n] [n (read-persisted-volume-stats test n)]) targets))
+       ;; Tolerate containers that already exited between FUSE kill and docker kill.
+       (doseq [c containers]
+         (let [{:keys [exit err]} (docker-try "kill" "-s" "KILL" c)]
+           (when (and (not (zero? exit))
+                      (not (re-find #"(?i)is not running" (or err ""))))
+             (throw (ex-info (str "docker kill failed for " c ": " (str/trim err))
+                             {:container c :exit exit :err err})))))
+       (let [post-kill (try
+                         (into {} (map (fn [n] [n (read-persisted-volume-stats test n)]) targets))
+                         (finally
+                           (doseq [n targets]
+                             (let [container (:container_name (manifest/node-spec test n))]
+                               (docker-try "start" container)
+                               (try (attach-net-agent! test n) (catch Throwable _))))))
              per-node (into {} (map (fn [n]
                                       (let [b (get-in state [:before-stats n])
                                             k (get post-kill n)]
@@ -1088,11 +1115,10 @@
                                     targets))
              buffered-delta (reduce + 0 (map :lazyfs-buffered-delta (vals per-node)))
              flushed-delta (reduce + 0 (map :lazyfs-flushed-delta (vals per-node)))
-             dropped-at-kill (reduce + 0 (map :lazyfs-dropped-at-kill (vals per-node)))]
-         (doseq [n targets]
-           (let [container (:container_name (manifest/node-spec test n))]
-             (docker! "start" container)
-             (attach-net-agent! test n)))
+             dropped-at-kill (reduce + 0 (map :lazyfs-dropped-at-kill (vals per-node)))
+             all-running? (every? (fn [c]
+                                    (= "true" (str/trim (or (:out (docker-try "inspect" "--format" "{{.State.Running}}" c)) ""))))
+                                  containers)]
          {:healed :lazyfs-quorum-powerloss
           :nodes targets
           :per-node-deltas per-node
@@ -1100,12 +1126,13 @@
           :lazyfs-buffered-delta buffered-delta
           :lazyfs-flushed-delta flushed-delta
           :lazyfs-dropped-at-kill dropped-at-kill
-          :verified-healed? true})))))
+          :verified-healed? all-running?})))))
 
 (defn snapshot-restore-after-trim-nemesis
   "Kyle Kingsbury S3 snapshot + log-trim + local-DB-wipe attack: triggers an explicit snapshot
   with log trimming, validates the victim's local /db exists BEFORE killing it, wipes /db,
-  restarts the victim, and polls cycle-scoped `docker logs --since` proving S3 restore."
+  restarts the victim, and polls BOTH cycle-scoped `docker logs --since` proving snapshot restore
+  AND `restatectl partitions list` proving the victim's partition 0 processor returned to Active."
   []
   (stateful-nemesis
    (fn [test]
@@ -1143,22 +1170,29 @@
      (let [victim (:victim state)
            container (:container_name (manifest/node-spec test victim))
            since (:restart-since state)
-           deadline (+ (System/currentTimeMillis) 15000)
-           restored? (loop []
-                       (let [{:keys [out err]} (if since
-                                                 (docker-try "logs" "--since" since container)
-                                                 (docker-try "logs" container))
-                             logs (str out err)
-                             found? (boolean (re-find #"Downloaded partition snapshot|Found partition snapshot, restoring it" logs))]
-                         (if (or found? (>= (System/currentTimeMillis) deadline))
-                           found?
-                           (do (Thread/sleep 250) (recur)))))
+           deadline (+ (System/currentTimeMillis) 20000)
+           {:keys [restored? active?]}
+           (loop []
+             (let [{:keys [out err]} (if since
+                                       (docker-try "logs" "--since" since container)
+                                       (docker-try "logs" container))
+                   logs (str out err)
+                   found-log? (boolean (re-find #"Downloaded partition snapshot|Found partition snapshot, restoring it" logs))
+                   rows (query-partition-processors test (:nodes test))
+                   victim-active? (boolean (some #(and (= 0 (:partition %))
+                                                       (= victim (:node %))
+                                                       (= "Active" (:status %)))
+                                                 rows))]
+               (if (or (and found-log? victim-active?) (>= (System/currentTimeMillis) deadline))
+                 {:restored? found-log? :active? victim-active?}
+                 (do (Thread/sleep 250) (recur)))))
            running? (= "true" (str/trim (or (:out (docker-try "inspect" "--format" "{{.State.Running}}" container)) "")))]
        {:healed :snapshot-restore-after-trim
         :victim victim
         :restart-since since
         :snapshot-restored? restored?
-        :verified-healed? (and running? restored?)}))))
+        :partition-active? active?
+        :verified-healed? (and running? restored? active?)}))))
 
 ;; --- Compound FIS Grey Storm ---
 
@@ -1363,8 +1397,8 @@
     "clock-skew-forward" "clock-skew-backward" "clock-skew-jump-large"
     "hyperdisk-leader-stall" "hyperdisk-grey-db-stall"
     "hyperdisk-zonal-outage" "hyperdisk-staggered-follower"})
-(def ^:private s3-nemesis-names
-  #{"s3-brownout" "s3-commit-drop" "snapshot-latest-commit-drop" "snapshot-restore-after-trim"})
+(def ^:private s3-nemesis-names #{"s3-brownout" "s3-commit-drop"})
+(def ^:private s3-snapshot-nemesis-names #{"snapshot-latest-commit-drop" "snapshot-restore-after-trim"})
 (def ^:private ddb-nemesis-names #{"ddb-brownout"})
 (def ^:private gcs-nemesis-names #{"gcs-brownout" "gcs-commit-drop"})
 (def ^:private azure-nemesis-names #{"azure-brownout" "azure-commit-drop"})
@@ -1374,11 +1408,17 @@
   the selected workload or cluster capabilities."
   [opts workload]
   (let [nem (:nemesis opts)
-        backends (or (:uses-backends workload) #{})]
+        backends (or (:uses-backends workload) #{})
+        store (get-in workload [:metadata-backend :store])]
     (when (and (contains? ebs-nemesis-names nem)
                (not (disk-fault-enabled? opts)))
       (throw (IllegalArgumentException.
               (str "Nemesis " nem " requires disk-fault-fs (FUSE3), which is disabled in cluster manifest"))))
+    (when (and (contains? s3-snapshot-nemesis-names nem)
+               (not= :s3-snapshot store))
+      (throw (IllegalArgumentException.
+              (str "Nemesis " nem " requires an S3 snapshot workload (:s3-snapshot), but "
+                   (:workload opts) " uses store " store))))
     (when (and (contains? s3-nemesis-names nem)
                (not (contains? backends :s3)))
       (throw (IllegalArgumentException.
@@ -1422,18 +1462,26 @@
         (conj (str fault " injected 0 storage faults (proxied-delta=" (:proxied-delta stop-val 0) ")")))
 
       (#{:s3-commit-drop :gcs-commit-drop :azure-commit-drop :snapshot-latest-commit-drop} fault)
-      (cond-> []
-        (not (pos? (:committed-and-dropped-delta stop-val 0)))
-        (conj (str fault " confirmed 0 upstream 2xx commits dropped (faulted-delta="
-                   (:faulted-delta stop-val 0) ")"))
-        (and (#{:snapshot-latest-commit-drop :gcs-commit-drop :azure-commit-drop} fault)
-             (false? (get-in stop-val [:manifest-check :valid?])))
-        (conj (str fault " produced dangling snapshot manifest: "
-                   (pr-str (get-in stop-val [:manifest-check :errors])))))
+      (let [mc (:manifest-check stop-val)
+            dropped (:committed-and-dropped-delta stop-val 0)]
+        (cond-> []
+          (not (pos? dropped))
+          (conj (str fault " confirmed 0 upstream 2xx commits dropped (faulted-delta="
+                     (:faulted-delta stop-val 0) ")"))
+          (and (= :snapshot-latest-commit-drop fault)
+               (pos? dropped)
+               (not (:checked? mc)))
+          (conj (str fault " dropped a confirmed latest.json commit but manifest verification did not run ("
+                     (pr-str mc) ")"))
+          (and (#{:snapshot-latest-commit-drop :gcs-commit-drop :azure-commit-drop} fault)
+               (false? (:valid? mc)))
+          (conj (str fault " produced dangling or unverifiable snapshot manifest: "
+                     (pr-str (:errors mc))))))
 
       (#{:ebs-pause :hyperdisk-leader-stall :hyperdisk-zonal-outage :hyperdisk-staggered-follower} fault)
       (let [per-node (:per-node-deltas stop-val)
-            targets (:nodes start-val)]
+            targets (:nodes start-val)
+            hyperdisk? (#{:hyperdisk-leader-stall :hyperdisk-zonal-outage :hyperdisk-staggered-follower} fault)]
         (cond-> []
           (not (pos? (:paused-ops-delta stop-val 0)))
           (conj (str fault " blocked 0 FUSE I/O operations (ops-delta=" (:ops-delta stop-val 0) ")"))
@@ -1441,6 +1489,8 @@
           (conj (str fault " measured 0ms blocked time"))
           (pos? (:in-flight-paused stop-val 0))
           (conj (str fault " left " (:in-flight-paused stop-val) " operations stuck after heal"))
+          (and hyperdisk? (seq targets) (not (map? per-node)))
+          (conj (str fault " missing :per-node-deltas for targets " (pr-str targets)))
           (and (map? per-node) (seq targets))
           (into (for [n targets
                       :let [d (get per-node n)]
@@ -1462,7 +1512,9 @@
       (#{:wal-bitflip-logstore :wal-bitflip-metadata :wal-truncate-logstore} fault)
       (cond-> []
         (str/blank? (:action start-val))
-        (conj (str fault " did not corrupt any WAL file")))
+        (conj (str fault " did not corrupt any WAL file"))
+        (not (:verified-healed? stop-val))
+        (conj (str fault " victim node did not remain healthy after WAL corruption/restart")))
 
       (= :kill-services fault)
       (cond-> []

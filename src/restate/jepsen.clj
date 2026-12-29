@@ -381,6 +381,7 @@
            {:pure-generators true
             :rate            rate
             :name            (str "restate-" (name (:workload opts)))
+            :nemesis-name    (:nemesis opts)
             :cluster-name    (str "jepsen-" unique-id)
             :uses-backends   (or (:uses-backends workload) #{})
             :metadata-backend backend

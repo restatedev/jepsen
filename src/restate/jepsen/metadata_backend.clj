@@ -36,7 +36,7 @@
    (java.nio.charset StandardCharsets)
    (java.time ZoneOffset ZonedDateTime)
    (java.time.format DateTimeFormatter)
-   (java.util Base64)
+   (java.util Base64 Locale)
    (javax.crypto Mac)
    (javax.crypto.spec SecretKeySpec)))
 
@@ -56,7 +56,7 @@
     :dynamodb (str "dynamodb://" table "/" key)))
 
 (defn snapshot-latest-keys
-  "Returns the expected S3 keys for every partition's published latest.json snapshot manifest."
+  "Returns the expected object keys for every partition's published latest.json snapshot manifest."
   [{:keys [prefix num-partitions]}]
   (mapv #(str prefix % "/latest.json") (range (or num-partitions 1))))
 
@@ -100,6 +100,14 @@
   (-> (URLEncoder/encode (str s) "UTF-8")
       (str/replace "+" "%20")))
 
+(def ^:private azure-http-date-fmt
+  (.withLocale (DateTimeFormatter/ofPattern "EEE, dd MMM yyyy HH:mm:ss 'GMT'") Locale/US))
+
+(defn- encode-path-segments [path]
+  (->> (str/split (str path) #"/")
+       (map url-encode-path-segment)
+       (str/join "/")))
+
 (defn- gcs-object-url [endpoint bucket key media?]
   (str (str/replace endpoint #"/+$" "")
        "/storage/v1/b/" (url-encode-path-segment bucket)
@@ -112,8 +120,14 @@
                          :timeout 10000
                          :throw-exceptions? false})]
     (if (= 200 (:status res))
-      {:found? true}
-      {:found? false :error (str "GCS GET " url " returned HTTP " (:status res))})))
+      (let [meta (try (json/parse-string (:body res) true) (catch Exception _ nil))]
+        {:found? true
+         :status 200
+         :content-length (some-> (:size meta) str parse-long)})
+      {:found? false
+       :status (:status res)
+       :not-found? (= 404 (:status res))
+       :error (str "GCS GET " url " returned HTTP " (:status res))})))
 
 (defn- gcs-get-object [{:keys [endpoint bucket key]}]
   (let [url (gcs-object-url endpoint bucket key true)
@@ -121,11 +135,16 @@
                          :timeout 10000
                          :throw-exceptions? false})]
     (if (= 200 (:status res))
-      {:found? true :body (:body res)}
-      {:found? false :status (:status res) :error (str "GCS GET " url " returned HTTP " (:status res))})))
+      {:found? true :status 200 :body (:body res)}
+      {:found? false
+       :status (:status res)
+       :not-found? (= 404 (:status res))
+       :error (str "GCS GET " url " returned HTTP " (:status res))})))
 
-(defn- azure-shared-key-headers [{:keys [method account-name account-key resource-path]}]
-  (let [x-ms-date (.format DateTimeFormatter/RFC_1123_DATE_TIME (ZonedDateTime/now ZoneOffset/UTC))
+(defn azure-shared-key-headers
+  "Computes Azure Blob SharedKey authorization headers using fixed-width RFC 1123 x-ms-date."
+  [{:keys [method account-name account-key resource-path date-time]}]
+  (let [x-ms-date (.format azure-http-date-fmt (or date-time (ZonedDateTime/now ZoneOffset/UTC)))
         x-ms-version "2023-11-03"
         canonical-headers (str "x-ms-date:" x-ms-date "\nx-ms-version:" x-ms-version "\n")
         canonical-resource (str "/" account-name resource-path)
@@ -143,8 +162,9 @@
      "authorization" (str "SharedKey " account-name ":" sig)}))
 
 (defn- azure-blob-request [{:keys [method endpoint account-name account-key container key]}]
-  (let [url (str (str/replace endpoint #"/+$" "") "/" container "/" key)
-        url-path (.getPath (URI. url))
+  (let [encoded-path (str "/" (url-encode-path-segment container) "/" (encode-path-segments key))
+        url (str (str/replace endpoint #"/+$" "") encoded-path)
+        url-path (.getRawPath (URI. url))
         headers (azure-shared-key-headers {:method method
                                            :account-name account-name
                                            :account-key account-key
@@ -155,49 +175,96 @@
                          :timeout 10000
                          :throw-exceptions? false})]
     (if (= 200 (:status res))
-      {:found? true :body (:body res)}
-      {:found? false :status (:status res) :error (str "Azure " (str/upper-case (name method)) " " url " returned HTTP " (:status res))})))
+      {:found? true
+       :status 200
+       :content-length (some-> (get-in res [:headers "content-length"]) parse-long)
+       :body (:body res)}
+      {:found? false
+       :status (:status res)
+       :not-found? (= 404 (:status res))
+       :error (str "Azure " (str/upper-case (name method)) " " url " returned HTTP " (:status res))})))
 
-(defn- verify-snapshot-manifest-with-ops!
+(defn verify-snapshot-manifest-with-ops!
   "Validates a partition's latest.json AND every referenced snapshot metadata.json and SST
-  file in any object store (S3, GCS, or Azure Blob) so a dangling latest.json always fails."
-  [get-fn exists-fn latest-key]
-  (let [latest-res (get-fn latest-key)]
-    (if-not (:found? latest-res)
-      {:found? false :key latest-key :error (:error latest-res)}
-      (let [latest (json/parse-string (:body latest-res) true)
-            snap-path (:path latest)
-            part-dir (str/replace latest-key #"/latest\.json$" "")]
-        (if (str/blank? snap-path)
-          {:found? false :key latest-key :error (str latest-key " missing :path field")}
-          (let [meta-key (str part-dir "/" snap-path "/metadata.json")
-                meta-res (get-fn meta-key)]
-            (if-not (:found? meta-res)
-              {:found? false :key meta-key
-               :error (str "dangling snapshot manifest " latest-key " -> missing " meta-key)}
-              (let [meta-doc (json/parse-string (:body meta-res) true)
-                    file-keys (mapv (fn [f]
-                                      (str part-dir "/" snap-path "/"
-                                           (str/replace (str (:name f)) #"^/+" "")))
-                                    (:files meta-doc))
-                    missing-files (->> file-keys
-                                       (remove #(:found? (exists-fn %)))
-                                       vec)]
-                (cond
-                  (empty? file-keys)
-                  {:found? false :key meta-key
-                   :error (str "snapshot metadata " meta-key " lists zero SST files")}
+  file in any object store (S3, GCS, or Azure Blob) so a dangling latest.json always fails.
+  Retries once if latest.json rotated to a newer snapshot_id during verification (retention race)."
+  ([get-fn exists-fn latest-key]
+   (verify-snapshot-manifest-with-ops! get-fn exists-fn latest-key 0))
+  ([get-fn exists-fn latest-key attempt]
+   (let [latest-res (get-fn latest-key)]
+     (if-not (:found? latest-res)
+       {:found? false :key latest-key :status (:status latest-res) :not-found? (:not-found? latest-res) :error (:error latest-res)}
+       (let [latest (json/parse-string (:body latest-res) true)
+             snap-path (:path latest)
+             snap-id (:snapshot_id latest)
+             part-dir (str/replace latest-key #"/latest\.json$" "")
+             maybe-retry (fn [failure]
+                           (if (< attempt 1)
+                             (let [reread (get-fn latest-key)
+                                   new-id (when (:found? reread)
+                                            (:snapshot_id (try (json/parse-string (:body reread) true)
+                                                               (catch Exception _ nil))))]
+                               (if (and (some? new-id) (not= new-id snap-id))
+                                 (verify-snapshot-manifest-with-ops! get-fn exists-fn latest-key (inc attempt))
+                                 failure))
+                             failure))]
+         (if (str/blank? snap-path)
+           {:found? false :key latest-key :error (str latest-key " missing :path field")}
+           (let [meta-key (str part-dir "/" snap-path "/metadata.json")
+                 meta-res (get-fn meta-key)]
+             (if-not (:found? meta-res)
+               (maybe-retry
+                {:found? false :key meta-key
+                 :error (str "dangling snapshot manifest " latest-key " -> missing " meta-key
+                             (when (:error meta-res) (str " (" (:error meta-res) ")")))})
+               (let [meta-doc (json/parse-string (:body meta-res) true)
+                     meta-snap-id (:snapshot_id meta-doc)
+                     files (vec (:files meta-doc))
+                     file-checks (mapv (fn [f]
+                                         (let [fname (str/replace (str (:name f)) #"^/+" "")
+                                               fkey (str part-dir "/" snap-path "/" fname)
+                                               expected-size (:size f)
+                                               ex (exists-fn fkey)]
+                                           {:key fkey
+                                            :found? (:found? ex)
+                                            :error (:error ex)
+                                            :expected-size expected-size
+                                            :actual-size (:content-length ex)}))
+                                       files)
+                     missing-files (vec (remove :found? file-checks))
+                     size-mismatches (vec (filter (fn [{:keys [found? expected-size actual-size]}]
+                                                    (and found?
+                                                         (number? expected-size)
+                                                         (number? actual-size)
+                                                         (not= (long expected-size) (long actual-size))))
+                                                  file-checks))]
+                 (cond
+                   (and (some? snap-id) (some? meta-snap-id) (not= snap-id meta-snap-id))
+                   {:found? false :key meta-key
+                    :error (str "snapshot_id mismatch between latest.json (" snap-id
+                                ") and metadata.json (" meta-snap-id ")")}
 
-                  (seq missing-files)
-                  {:found? false :key latest-key
-                   :error (str "dangling snapshot " snap-path " missing SST file(s): "
-                               (str/join ", " missing-files))}
+                   (empty? files)
+                   {:found? false :key meta-key
+                    :error (str "snapshot metadata " meta-key " lists zero SST files")}
 
-                  :else
-                  {:found? true
-                   :key latest-key
-                   :snapshot-id (:snapshot_id latest)
-                   :verified-files (cons meta-key file-keys)})))))))))
+                   (seq missing-files)
+                   (maybe-retry
+                    {:found? false :key latest-key
+                     :error (str "dangling snapshot " snap-path " missing SST file(s): "
+                                 (str/join ", " (map :key missing-files)))})
+
+                   (seq size-mismatches)
+                   (maybe-retry
+                    {:found? false :key latest-key
+                     :error (str "snapshot " snap-path " SST size mismatch: "
+                                 (pr-str size-mismatches))})
+
+                   :else
+                   {:found? true
+                    :key latest-key
+                    :snapshot-id snap-id
+                    :verified-files (cons meta-key (mapv :key file-checks))}))))))))))
 
 (defn- snapshot-ops-for-test [test backend]
   (let [store (:store backend)]
@@ -236,22 +303,37 @@
 (defn verify-snapshot-manifest-if-present!
   "Immediately checks any published latest.json -> metadata.json -> *.sst chain during a
   fault window (e.g., right after snapshot-latest-commit-drop) before a later periodic
-  snapshot could overwrite a dangling manifest. Returns {:checked? false} if no latest.json
-  was published yet, or {:checked? true :valid? bool ...} when present."
+  snapshot could overwrite a dangling manifest.
+  Fails closed on any non-404 storage/auth error rather than silently returning {:checked? false}."
   [test]
-  (let [backend (:metadata-backend test)]
-    (if-let [{:keys [get-fn exists-fn]} (and backend (snapshot-ops-for-test test backend))]
-      (let [present-keys (filter #(:found? (exists-fn %))
-                                 (snapshot-latest-keys backend))]
-        (if (empty? present-keys)
-          {:checked? false :valid? true}
-          (let [results (mapv #(verify-snapshot-manifest-with-ops! get-fn exists-fn %) present-keys)
-                failed (filter (complement :found?) results)]
+  (let [backend (:metadata-backend test)
+        snapshot-store? (#{:s3-snapshot :gcs-snapshot :azure-snapshot} (:store backend))]
+    (if-not snapshot-store?
+      {:checked? false :valid? true}
+      (if-let [{:keys [get-fn exists-fn]} (snapshot-ops-for-test test backend)]
+        (let [probes (mapv (fn [k] (assoc (exists-fn k) :key k))
+                           (snapshot-latest-keys backend))
+              probe-errors (vec (filter (fn [p] (and (not (:found? p)) (not (:not-found? p)))) probes))
+              present-keys (mapv :key (filter :found? probes))]
+          (cond
+            (seq probe-errors)
             {:checked? true
-             :valid? (empty? failed)
-             :verified-snapshots (mapv :snapshot-id results)
-             :errors (mapv :error failed)})))
-      {:checked? false :valid? true})))
+             :valid? false
+             :errors (mapv :error probe-errors)}
+
+            (empty? present-keys)
+            {:checked? false :valid? true}
+
+            :else
+            (let [results (mapv #(verify-snapshot-manifest-with-ops! get-fn exists-fn %) present-keys)
+                  failed (filter (complement :found?) results)]
+              {:checked? true
+               :valid? (empty? failed)
+               :verified-snapshots (mapv :snapshot-id results)
+               :errors (mapv :error failed)})))
+        {:checked? true
+         :valid? false
+         :errors [(str "No direct verification endpoint configured for snapshot store " (:store backend))]}))))
 
 (defn- direct-lookup!
   "Verifies the key or every partition's latest.json (plus referenced metadata.json & SSTs)

@@ -29,9 +29,11 @@
    (java.io File)
    (java.util.concurrent TimeUnit)))
 
-(defn- redact-cmd [cmd]
+(defn redact-cmd
+  "Redacts credential-bearing KEY=VAL arguments before logging or throwing Docker diagnostics."
+  [cmd]
   (mapv (fn [arg]
-          (if (re-find #"(?i)(SECRET|PASSWORD|TOKEN|ACCESS_KEY)=" arg)
+          (if (re-find #"(?i)(SECRET|PASSWORD|TOKEN|ACCESS_KEY|ACCOUNT_KEY|API_KEY|PRIVATE_KEY|SERVICE_ACCOUNT_KEY|_KEY)=" arg)
             (str (first (str/split arg #"=" 2)) "=<redacted>")
             arg))
         cmd))

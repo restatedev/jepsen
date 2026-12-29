@@ -135,8 +135,8 @@
 
 (defn workload-gcs
   "Restate Metadata Store-backed Set test workload, using the object-store backend with a GCS
-  bucket. Supports both real GCS (--gcp-credentials-file) and local fake-gcs-server emulator
-  (:gcs-base-url from cluster manifest, using GOOGLE_BASE_URL + GOOGLE_SKIP_SIGNATURE=true)."
+  bucket. Supports both real GCS (--gcp-credentials-file) and the local GCS XML+JSON emulator
+  (:gcs-base-url from cluster manifest, using GOOGLE_SERVICE_ACCOUNT_KEY + GOOGLE_SKIP_SIGNATURE=true)."
   [opts]
   (let [gcs-bucket (:gcs-bucket opts)
         gcs-base-url (:gcs-base-url opts)

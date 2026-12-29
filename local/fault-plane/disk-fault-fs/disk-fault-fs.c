@@ -91,10 +91,12 @@ static atomic_long  g_lazyfs_pending = 0;
 
 static void sleep_ms(int ms) {
     if (ms <= 0) return;
-    struct timespec ts;
-    ts.tv_sec = ms / 1000;
-    ts.tv_nsec = (long)(ms % 1000) * 1000000L;
-    nanosleep(&ts, NULL);
+    struct timespec req, rem;
+    req.tv_sec = ms / 1000;
+    req.tv_nsec = (long)(ms % 1000) * 1000000L;
+    while (nanosleep(&req, &rem) < 0 && errno == EINTR) {
+        req = rem;
+    }
 }
 
 static long elapsed_ms(const struct timespec *a, const struct timespec *b) {
@@ -354,8 +356,17 @@ static int flush_dirty_chunks(const char *only_path) {
     while (cur) {
         dirty_chunk_t *next = cur->next;
         if (!only_path || strcmp(cur->path, only_path) == 0) {
+            /* Decrement pending and persist stats BEFORE writing to the backing file so a
+             * SIGKILL mid-flush can never overcount an already-written chunk as dropped. */
+            atomic_fetch_sub(&g_lazyfs_pending, 1);
+            mark_stats_changed();
+            write_stats_file(0, 0);
+
             int werr = write_chunk_to_backing(cur);
             if (werr != 0) {
+                atomic_fetch_add(&g_lazyfs_pending, 1);
+                mark_stats_changed();
+                write_stats_file(0, 0);
                 err = werr;
                 break;
             }
@@ -363,7 +374,6 @@ static int flush_dirty_chunks(const char *only_path) {
             else g_dirty_head = next;
             if (g_dirty_tail == cur) g_dirty_tail = prev;
             g_dirty_bytes -= cur->len;
-            atomic_fetch_sub(&g_lazyfs_pending, 1);
             atomic_fetch_add(&g_lazyfs_flushed, 1);
             free(cur->data);
             free(cur);
@@ -383,6 +393,7 @@ static int flush_dirty_chunks(const char *only_path) {
 }
 
 static void drop_dirty_path(const char *path) {
+    int dropped_any = 0;
     pthread_mutex_lock(&g_dirty_mu);
     dirty_chunk_t *prev = NULL;
     dirty_chunk_t *cur = g_dirty_head;
@@ -396,12 +407,17 @@ static void drop_dirty_path(const char *path) {
             atomic_fetch_sub(&g_lazyfs_pending, 1);
             free(cur->data);
             free(cur);
+            dropped_any = 1;
         } else {
             prev = cur;
         }
         cur = next;
     }
     pthread_mutex_unlock(&g_dirty_mu);
+    if (dropped_any) {
+        mark_stats_changed();
+        write_stats_file(0, 0);
+    }
 }
 
 static void rename_dirty_path(const char *from, const char *to) {

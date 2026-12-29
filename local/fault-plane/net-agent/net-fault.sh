@@ -17,7 +17,7 @@ find_mesh_iface() {
 chain_exists() {
   err="$(iptables -S "$1" 2>&1 >/dev/null)" && return 0
   case "${err}" in
-    *"No chain/target/match"*|*"does not exist"*)
+    *"No chain/target/match"*|*"Chain 'JEPSEN_"*"' does not exist"*)
       return 1
       ;;
     *)
@@ -142,7 +142,8 @@ case "${cmd}" in
     iface="$(find_mesh_iface)"
     [ -n "${iface}" ] || { echo "mesh interface not found" >&2; exit 1; }
 
-    if tc qdisc show dev "${iface}" | grep -qE 'qdisc (netem|prio) '; then
+    qdisc_out="$(tc qdisc show dev "${iface}")"
+    if printf '%s\n' "${qdisc_out}" | grep -qE 'qdisc (netem|prio) '; then
       tc qdisc del dev "${iface}" root
     fi
     tc qdisc add dev "${iface}" root handle 1: prio bands 3 priomap 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0

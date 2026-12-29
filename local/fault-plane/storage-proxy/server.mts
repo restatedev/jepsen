@@ -60,6 +60,7 @@ const azureListenPort = Number(process.env.AZURE_LISTEN_PORT ?? "10000");
 const controlPort = Number(process.env.CONTROL_PORT ?? "9990");
 
 let rules: FaultRule[] = [];
+let statsGen = 0;
 const activeBlackholes = new Set<() => void>();
 
 function freshStats() {
@@ -75,6 +76,12 @@ function freshStats() {
 
 let stats = freshStats();
 
+function bumpStat(reqGen: number, fn: () => void) {
+  if (reqGen === statsGen) {
+    fn();
+  }
+}
+
 function cancelActiveBlackholes() {
   for (const cancel of activeBlackholes) {
     cancel();
@@ -87,21 +94,80 @@ function normalizeIp(remoteAddress: string | undefined): string {
   return remoteAddress.startsWith("::ffff:") ? remoteAddress.slice(7) : remoteAddress;
 }
 
+function ipv4ToUint32(ip: string): number | null {
+  const parts = ip.split(".");
+  if (parts.length !== 4) return null;
+  let acc = 0;
+  for (const p of parts) {
+    if (!/^\d+$/.test(p)) return null;
+    const n = Number(p);
+    if (n < 0 || n > 255) return null;
+    acc = ((acc << 8) | n) >>> 0;
+  }
+  return acc;
+}
+
 function ipMatches(sourceIp: string, patterns: string[] | undefined): boolean {
   if (!patterns || patterns.length === 0) return true;
+  const srcInt = ipv4ToUint32(sourceIp);
   return patterns.some((p) => {
     if (p === "*") return true;
-    if (p.endsWith("/24")) {
-      const prefix = p.slice(0, -3).split(".").slice(0, 3).join(".") + ".";
-      return sourceIp.startsWith(prefix);
-    }
-    if (p.endsWith("/16")) {
-      const prefix = p.slice(0, -3).split(".").slice(0, 2).join(".") + ".";
-      return sourceIp.startsWith(prefix);
+    const slash = p.indexOf("/");
+    if (slash !== -1 && srcInt !== null) {
+      const netInt = ipv4ToUint32(p.slice(0, slash));
+      const bits = Number(p.slice(slash + 1));
+      if (netInt !== null && Number.isInteger(bits) && bits >= 0 && bits <= 32) {
+        if (bits === 0) return true;
+        const mask = (0xffffffff << (32 - bits)) >>> 0;
+        return (srcInt & mask) === (netInt & mask);
+      }
     }
     if (p.endsWith(".")) return sourceIp.startsWith(p);
     return sourceIp === p;
   });
+}
+
+function safeDecodePath(p: string): string {
+  try {
+    return decodeURIComponent(p);
+  } catch {
+    return p;
+  }
+}
+
+/**
+ * Distinguishes operations that actually commit/publish an object from staging or initiation
+ * calls (S3/GCS multipart initiation or UploadPart, Azure StageBlock ?comp=block).
+ */
+function isCommitOperation(backend: Backend, method: string, urlPath: string, amzTarget: string): boolean {
+  const qIdx = urlPath.indexOf("?");
+  const rawPath = qIdx === -1 ? urlPath : urlPath.slice(0, qIdx);
+  const params = new URLSearchParams(qIdx === -1 ? "" : urlPath.slice(qIdx + 1));
+
+  if (backend === "s3") {
+    if (method === "PUT") return !params.has("uploadId") && !params.has("partNumber");
+    if (method === "POST") return params.has("uploadId") && !params.has("uploads");
+    return false;
+  }
+  if (backend === "gcs") {
+    if (rawPath.startsWith("/upload/storage/v1/")) return method === "POST" || method === "PUT";
+    if (method === "PUT") return !params.has("uploadId") && !params.has("partNumber");
+    if (method === "POST") return params.has("uploadId") && !params.has("uploads");
+    if (method === "PATCH") return true;
+    return false;
+  }
+  if (backend === "azure") {
+    if (method === "PUT") {
+      const comp = (params.get("comp") ?? "").toLowerCase();
+      // PutBlob (no comp) or PutBlockList (comp=blocklist) commit the blob; comp=block only stages.
+      return comp === "" || comp === "blocklist";
+    }
+    return false;
+  }
+  if (backend === "dynamodb") {
+    return method === "POST" && /(PutItem|UpdateItem|DeleteItem|TransactWriteItems|BatchWriteItem)/.test(amzTarget);
+  }
+  return false;
 }
 
 function matchRule(
@@ -111,15 +177,23 @@ function matchRule(
   urlPath: string,
   amzTarget: string,
 ): FaultRule | undefined {
-  const pathOnly = urlPath.split("?")[0];
+  const rawPathOnly = urlPath.split("?")[0];
+  const decodedPathOnly = safeDecodePath(rawPathOnly);
   for (const rule of rules) {
     if (rule.backend && rule.backend !== "*" && rule.backend !== backend) continue;
     if (!ipMatches(sourceIp, rule.source_ips)) continue;
     if (rule.methods && rule.methods.length > 0 && !rule.methods.includes("*") && !rule.methods.includes(method)) {
       continue;
     }
-    if (rule.path_prefix && !pathOnly.startsWith(rule.path_prefix)) continue;
-    if (rule.path_suffix && !pathOnly.endsWith(rule.path_suffix)) continue;
+    if (rule.action === "commit_then_drop" && !isCommitOperation(backend, method, urlPath, amzTarget)) {
+      continue;
+    }
+    if (rule.path_prefix && !rawPathOnly.startsWith(rule.path_prefix) && !decodedPathOnly.startsWith(rule.path_prefix)) {
+      continue;
+    }
+    if (rule.path_suffix && !rawPathOnly.endsWith(rule.path_suffix) && !decodedPathOnly.endsWith(rule.path_suffix)) {
+      continue;
+    }
     if (rule.amz_target && !amzTarget.includes(rule.amz_target)) continue;
     const prob = rule.probability ?? 1.0;
     if (prob < 1.0 && Math.random() >= prob) continue;
@@ -128,7 +202,7 @@ function matchRule(
   return undefined;
 }
 
-function sendStorageError(backend: Backend, res: http.ServerResponse, rule: FaultRule) {
+function sendStorageError(backend: Backend, urlPath: string, res: http.ServerResponse, rule: FaultRule) {
   const status = rule.status ?? (backend === "dynamodb" ? 500 : 503);
   if (backend === "s3") {
     const code = rule.error_code ?? (status === 503 ? "SlowDown" : "InternalError");
@@ -142,20 +216,34 @@ function sendStorageError(backend: Backend, res: http.ServerResponse, rule: Faul
     });
     res.end(xml);
   } else if (backend === "gcs") {
-    const code = rule.error_code ?? (status === 429 ? "rateLimitExceeded" : "backendError");
-    const body = JSON.stringify({
-      error: {
-        code: status,
-        message: `Injected GCS fault (${code})`,
-        errors: [{ domain: "global", reason: code, message: `Injected GCS fault (${code})` }],
-      },
-    });
-    res.writeHead(status, {
-      "content-type": "application/json",
-      "content-length": Buffer.byteLength(body),
-      "x-jepsen-fault": `error:${code}`,
-    });
-    res.end(body);
+    const isJsonApi = urlPath.startsWith("/storage/v1/") || urlPath.startsWith("/upload/storage/v1/");
+    if (isJsonApi) {
+      const code = rule.error_code ?? (status === 429 ? "rateLimitExceeded" : "backendError");
+      const body = JSON.stringify({
+        error: {
+          code: status,
+          message: `Injected GCS fault (${code})`,
+          errors: [{ domain: "global", reason: code, message: `Injected GCS fault (${code})` }],
+        },
+      });
+      res.writeHead(status, {
+        "content-type": "application/json",
+        "content-length": Buffer.byteLength(body),
+        "x-jepsen-fault": `error:${code}`,
+      });
+      res.end(body);
+    } else {
+      const code = rule.error_code ?? (status === 429 ? "SlowDown" : "InternalError");
+      const xml =
+        `<?xml version="1.0" encoding="UTF-8"?>` +
+        `<Error><Code>${code}</Code><Message>Injected GCS XML fault (${code})</Message></Error>`;
+      res.writeHead(status, {
+        "content-type": "application/xml",
+        "content-length": Buffer.byteLength(xml),
+        "x-jepsen-fault": `error:${code}`,
+      });
+      res.end(xml);
+    }
   } else if (backend === "azure") {
     const code = rule.error_code ?? (status === 503 ? "ServerBusy" : "InternalError");
     const xml =
@@ -198,8 +286,9 @@ function forwardRequest(
   req: http.IncomingMessage,
   body: Buffer,
   res: http.ServerResponse,
-  opts: { commitThenDrop?: boolean; truncate?: boolean } = {},
+  opts: { commitThenDrop?: boolean; truncate?: boolean; reqStatsGen?: number } = {},
 ) {
+  const reqGen = opts.reqStatsGen ?? statsGen;
   const upstreamReq = http.request(
     {
       hostname: upstreamHost,
@@ -215,13 +304,23 @@ function forwardRequest(
         // Only drop when upstream genuinely committed (2xx). Forward 412/4xx/5xx normally so
         // precondition failures are never miscounted as ambiguous commits.
         if (status >= 200 && status < 300) {
+          let settled = false;
+          const finishDrop = (countCommit: boolean) => {
+            if (settled) return;
+            settled = true;
+            if (countCommit) {
+              bumpStat(reqGen, () => {
+                stats.faulted++;
+                stats.committed_and_dropped++;
+                stats.by_action["commit_then_drop"] = (stats.by_action["commit_then_drop"] ?? 0) + 1;
+              });
+            }
+            if (!req.socket.destroyed) req.socket.destroy();
+          };
           upstreamRes.resume();
-          upstreamRes.on("end", () => {
-            stats.faulted++;
-            stats.committed_and_dropped++;
-            stats.by_action["commit_then_drop"] = (stats.by_action["commit_then_drop"] ?? 0) + 1;
-            req.socket.destroy();
-          });
+          upstreamRes.on("end", () => finishDrop(true));
+          upstreamRes.on("aborted", () => finishDrop(false));
+          upstreamRes.on("error", () => finishDrop(false));
           return;
         }
         res.writeHead(status, upstreamRes.headers);
@@ -234,17 +333,27 @@ function forwardRequest(
         res.flushHeaders();
         let truncated = false;
         upstreamRes.on("data", (chunk: Buffer) => {
-          if (!truncated) {
+          if (!truncated && chunk.length > 0) {
             truncated = true;
+            bumpStat(reqGen, () => {
+              stats.faulted++;
+              stats.by_action["truncate"] = (stats.by_action["truncate"] ?? 0) + 1;
+            });
             const half = Math.max(1, Math.floor(chunk.length / 2));
             upstreamRes.destroy();
             res.write(chunk.subarray(0, half), () => {
-              req.socket.destroy();
+              if (!req.socket.destroyed) req.socket.destroy();
             });
           }
         });
         upstreamRes.on("end", () => {
           if (!truncated && !res.writableEnded) res.end();
+        });
+        upstreamRes.on("aborted", () => {
+          if (!res.writableEnded) res.destroy();
+        });
+        upstreamRes.on("error", () => {
+          if (!res.writableEnded) res.destroy();
         });
         return;
       }
@@ -275,13 +384,16 @@ function forwardRequest(
 
 function createProxyServer(backend: Backend, upstreamHost: string, upstreamPort: number): http.Server {
   return http.createServer(async (req, res) => {
+    const reqGen = statsGen;
     const sourceIp = normalizeIp(req.socket.remoteAddress);
     const method = (req.method ?? "GET").toUpperCase();
     const urlPath = req.url ?? "/";
 
-    stats.proxied++;
-    stats.by_backend[backend]++;
-    stats.by_source_ip[sourceIp] = (stats.by_source_ip[sourceIp] ?? 0) + 1;
+    bumpStat(reqGen, () => {
+      stats.proxied++;
+      stats.by_backend[backend]++;
+      stats.by_source_ip[sourceIp] = (stats.by_source_ip[sourceIp] ?? 0) + 1;
+    });
 
     let body: Buffer;
     try {
@@ -293,26 +405,32 @@ function createProxyServer(backend: Backend, upstreamHost: string, upstreamPort:
     const amzTarget = String(req.headers["x-amz-target"] ?? "");
     const rule = matchRule(backend, sourceIp, method, urlPath, amzTarget);
     if (!rule) {
-      forwardRequest(upstreamHost, upstreamPort, req, body, res);
+      forwardRequest(upstreamHost, upstreamPort, req, body, res, { reqStatsGen: reqGen });
       return;
     }
 
     switch (rule.action) {
       case "error":
-        stats.faulted++;
-        stats.by_action["error"] = (stats.by_action["error"] ?? 0) + 1;
-        sendStorageError(backend, res, rule);
+        bumpStat(reqGen, () => {
+          stats.faulted++;
+          stats.by_action["error"] = (stats.by_action["error"] ?? 0) + 1;
+        });
+        sendStorageError(backend, urlPath, res, rule);
         return;
 
       case "reset":
-        stats.faulted++;
-        stats.by_action["reset"] = (stats.by_action["reset"] ?? 0) + 1;
+        bumpStat(reqGen, () => {
+          stats.faulted++;
+          stats.by_action["reset"] = (stats.by_action["reset"] ?? 0) + 1;
+        });
         req.socket.destroy();
         return;
 
       case "blackhole": {
-        stats.faulted++;
-        stats.by_action["blackhole"] = (stats.by_action["blackhole"] ?? 0) + 1;
+        bumpStat(reqGen, () => {
+          stats.faulted++;
+          stats.by_action["blackhole"] = (stats.by_action["blackhole"] ?? 0) + 1;
+        });
         const hangMs = rule.hang_ms ?? 15000;
         let timer: ReturnType<typeof setTimeout> | undefined;
         const cancel = () => {
@@ -330,25 +448,25 @@ function createProxyServer(backend: Backend, upstreamHost: string, upstreamPort:
       }
 
       case "delay": {
-        stats.faulted++;
-        stats.by_action["delay"] = (stats.by_action["delay"] ?? 0) + 1;
+        bumpStat(reqGen, () => {
+          stats.faulted++;
+          stats.by_action["delay"] = (stats.by_action["delay"] ?? 0) + 1;
+        });
         const base = rule.delay_ms ?? 250;
         const jitter = rule.jitter_ms ?? 0;
         const waitMs = Math.max(0, Math.round(base + (Math.random() * 2 - 1) * jitter));
         await new Promise<void>((resolve) => setTimeout(resolve, waitMs));
         if (req.socket.destroyed) return;
-        forwardRequest(upstreamHost, upstreamPort, req, body, res);
+        forwardRequest(upstreamHost, upstreamPort, req, body, res, { reqStatsGen: reqGen });
         return;
       }
 
       case "commit_then_drop":
-        forwardRequest(upstreamHost, upstreamPort, req, body, res, { commitThenDrop: true });
+        forwardRequest(upstreamHost, upstreamPort, req, body, res, { commitThenDrop: true, reqStatsGen: reqGen });
         return;
 
       case "truncate":
-        stats.faulted++;
-        stats.by_action["truncate"] = (stats.by_action["truncate"] ?? 0) + 1;
-        forwardRequest(upstreamHost, upstreamPort, req, body, res, { truncate: true });
+        forwardRequest(upstreamHost, upstreamPort, req, body, res, { truncate: true, reqStatsGen: reqGen });
         return;
     }
   });
@@ -373,6 +491,7 @@ const controlServer = http.createServer(async (req, res) => {
       return json(200, { rules, stats });
     }
     if (path === "/stats/reset" && method === "POST") {
+      statsGen++;
       stats = freshStats();
       return json(200, { ok: true, stats });
     }
@@ -380,6 +499,7 @@ const controlServer = http.createServer(async (req, res) => {
       rules = [];
       cancelActiveBlackholes();
       if (parsedUrl.searchParams.get("reset_stats") === "1") {
+        statsGen++;
         stats = freshStats();
       }
       return json(200, { ok: true, rules, stats });

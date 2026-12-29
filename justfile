@@ -131,15 +131,21 @@ local-down:
 local-test workload="set-vo" nemesis="partition-random-node" duration="15" image="ghcr.io/restatedev/restate:main" rate="10":
   #!/usr/bin/env bash
   set -euo pipefail
-  if [ ! -f local/cluster.json ]; then
+  CLUSTER_ID="${JEPSEN_LOCAL_CLUSTER_ID:-restate-jepsen-local}"
+  DEFAULT_MANIFEST="local/cluster.json"
+  if [ "${CLUSTER_ID}" != "restate-jepsen-local" ]; then
+    DEFAULT_MANIFEST="local/cluster-${CLUSTER_ID}.json"
+  fi
+  MANIFEST="${JEPSEN_MANIFEST_PATH:-${DEFAULT_MANIFEST}}"
+  if [ ! -f "${MANIFEST}" ]; then
     just local-up
   fi
   NODE_ARGS=()
   while IFS= read -r node_id; do
     NODE_ARGS+=(--node "${node_id}")
-  done < <(jq -r '.nodes[].id' local/cluster.json)
+  done < <(jq -r '.nodes[].id' "${MANIFEST}")
   just _lein run test \
-    --cluster-manifest local/cluster.json \
+    --cluster-manifest "${MANIFEST}" \
     "${NODE_ARGS[@]}" \
     --image "{{image}}" \
     --workload "{{workload}}" \
@@ -185,11 +191,17 @@ local-fis-smoke duration="15" image="ghcr.io/restatedev/restate:main":
 local-hyperdisk-repro image="ghcr.io/restatedev/restate:main" duration="25" interval="8" *extra_args:
   #!/usr/bin/env bash
   set -euo pipefail
+  CLUSTER_ID="${JEPSEN_LOCAL_CLUSTER_ID:-restate-jepsen-local}"
+  DEFAULT_MANIFEST="local/cluster.json"
+  if [ "${CLUSTER_ID}" != "restate-jepsen-local" ]; then
+    DEFAULT_MANIFEST="local/cluster-${CLUSTER_ID}.json"
+  fi
+  MANIFEST="${JEPSEN_MANIFEST_PATH:-${DEFAULT_MANIFEST}}"
   just local-up
   NODE_ARGS=()
   while IFS= read -r node_id; do
     NODE_ARGS+=(--node "${node_id}")
-  done < <(jq -r '.nodes[].id' local/cluster.json)
+  done < <(jq -r '.nodes[].id' "${MANIFEST}")
   for nemesis in \
     hyperdisk-leader-stall \
     hyperdisk-grey-db-stall \
@@ -197,7 +209,7 @@ local-hyperdisk-repro image="ghcr.io/restatedev/restate:main" duration="25" inte
     hyperdisk-staggered-follower; do
     echo "=== Hyperdisk repro: set-vo (${nemesis}, interval={{interval}}s) ==="
     just _lein run test \
-      --cluster-manifest local/cluster.json \
+      --cluster-manifest "${MANIFEST}" \
       "${NODE_ARGS[@]}" \
       --image "{{image}}" \
       --workload set-vo \

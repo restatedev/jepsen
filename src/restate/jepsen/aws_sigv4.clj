@@ -120,8 +120,12 @@
                           :timeout 10000
                           :throw-exceptions? false})]
     (if (= 200 (:status res))
-      {:found? true}
+      {:found? true
+       :status 200
+       :content-length (some-> (get-in res [:headers "content-length"]) parse-long)}
       {:found? false
+       :status (:status res)
+       :not-found? (= 404 (:status res))
        :error (str "S3 HEAD " url " returned HTTP " (:status res))})))
 
 (defn s3-get-object
@@ -139,9 +143,10 @@
                          :timeout 10000
                          :throw-exceptions? false})]
     (if (= 200 (:status res))
-      {:found? true :body (:body res)}
+      {:found? true :status 200 :body (:body res)}
       {:found? false
        :status (:status res)
+       :not-found? (= 404 (:status res))
        :error (str "S3 GET " url " returned HTTP " (:status res))})))
 
 (defn s3-prefix-non-empty?

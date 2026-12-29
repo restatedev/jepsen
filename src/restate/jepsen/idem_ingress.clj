@@ -110,9 +110,11 @@
                           {:op-id op-id :results (vec distinct-results)}))))
               vec)
          ;; Normalize witness side_effect_records map keys to strings for exact reconciliation.
+         ;; Always reconcile every acknowledged op whenever witness-report is present (even if
+         ;; side_effect_records is empty!) so missing ledger records cannot silently pass.
          witness-records (into {} (map (fn [[k v]] [(name k) v]) (:side_effect_records witness-report)))
          unreconciled-acks
-         (if (seq witness-records)
+         (if (some? witness-report)
            (->> by-op-id
                 (keep (fn [[op-id ops]]
                         (let [sample (:value (first ops))
@@ -180,7 +182,10 @@
     (check [_this test history _opts]
       ;; ctx.run is at-least-once under any failure/failover (leader loss, partition, disk stall,
       ;; or SDK crash), while strict single-invocation-per-key and Witness reconciliation always hold.
-      (let [allow-retries? (not= "none" (:nemesis test))]
+      ;; Use :nemesis-name (preserved before restate-test replaces :nemesis with the Nemesis object)
+      ;; so --nemesis none enforces strict zero-retry baseline verification.
+      (let [nem-name (or (:nemesis-name test) (when (string? (:nemesis test)) (:nemesis test)))
+            allow-retries? (and (some? nem-name) (not= "none" nem-name))]
         (analyze-idem-ingress history
                               (fetch-witness-report test)
                               {:allow-ctx-run-retries? allow-retries?})))))

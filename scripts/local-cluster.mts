@@ -27,7 +27,14 @@ import { setTimeout as delay } from "node:timers/promises";
 const repoRoot = resolve(dirname(new URL(import.meta.url).pathname), "..");
 const composeFile = join(repoRoot, "local", "docker-compose.yml");
 const clusterId = process.env.JEPSEN_LOCAL_CLUSTER_ID ?? "restate-jepsen-local";
-const meshPrefix = process.env.JEPSEN_MESH_PREFIX ?? "10.99";
+function defaultMeshPrefix(id: string): string {
+  if (id === "restate-jepsen-local") return "10.99";
+  const hash = createHash("sha256").update(id).digest();
+  // Map non-default cluster IDs deterministically to 10.100..10.250 so parallel clusters never collide on 10.99.0.0/16.
+  const secondOctet = 100 + (hash[0] % 151);
+  return `10.${secondOctet}`;
+}
+const meshPrefix = process.env.JEPSEN_MESH_PREFIX ?? defaultMeshPrefix(clusterId);
 const manifestPath =
   process.env.JEPSEN_MANIFEST_PATH ??
   join(repoRoot, "local", clusterId === "restate-jepsen-local" ? "cluster.json" : `cluster-${clusterId}.json`);

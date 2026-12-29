@@ -82,7 +82,7 @@ services:
         ipv4_address: ${JEPSEN_MESH_PREFIX:-10.99}.0.14
 
   azurite:
-    image: ${JEPSEN_AZURITE_IMAGE:-mcr.microsoft.com/azure-storage/azurite:latest}
+    image: ${JEPSEN_AZURITE_IMAGE:-mcr.microsoft.com/azure-storage/azurite@sha256:c26024d62bf4a5b88a40968afd217234c00e1fc9a4790dc6105d1ca7979f6eec}
     container_name: ${JEPSEN_LOCAL_CLUSTER_ID:-restate-jepsen-local}-azurite
     command:
       - "azurite-blob"

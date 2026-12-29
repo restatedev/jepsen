@@ -18,6 +18,7 @@
             [restate.jepsen.cluster-manifest :as manifest]
             [restate.jepsen.fault-actuator :as fault]
             [restate.jepsen.idem-ingress :as idem-ingress]
+            [restate.jepsen.local-docker :as local-docker]
             [restate.jepsen.metadata-backend :as metadata-backend]
             [restate.jepsen.checker.tail-ok :refer [all-nodes-ok-after-final-heal]]
             [restate.jepsen.set-metadata-store :as set-mds]
@@ -347,12 +348,28 @@
                    "\"networks\":{\"mesh\":\"m\",\"mgmt\":\"g\"},"
                    "\"nodes\":[{\"id\":\"n1\",\"node_id\":1,\"zone\":\"az-a\"}],"
                    "\"backends\":{\"s3\":{\"bucket\":\"b\",\"endpoint\":\"http://s3:7070\","
-                   "\"access_key_id\":\"secret-ak\",\"secret_access_key\":\"secret-sk\"}}}"))
+                   "\"access_key_id\":\"secret-ak\",\"secret_access_key\":\"secret-sk\"},"
+                   "\"azure\":{\"container\":\"c\",\"endpoint\":\"http://az:10000/acct\","
+                   "\"account_name\":\"acct\",\"account_key\":\"c2VjcmV0LWtleQ==\"}}}"))
     (let [m (manifest/load-manifest (.getPath tmp))]
       (is (nil? (get-in m [:backends :s3 :access_key_id])))
       (is (nil? (get-in m [:backends :s3 :secret_access_key])))
+      (is (nil? (get-in m [:backends :azure :account_key])))
       (is (= {:access-key-id "secret-ak" :secret-access-key "secret-sk"}
-             (manifest/backend-creds {:cluster-manifest-file (.getPath tmp)} :s3))))))
+             (manifest/backend-creds {:cluster-manifest-file (.getPath tmp)} :s3)))
+      (is (= {:account-name "acct" :account-key "c2VjcmV0LWtleQ=="}
+             (manifest/backend-creds {:cluster-manifest-file (.getPath tmp)} :azure)))))
+  (testing "redact-cmd scrubs AWS, Azure, and generic *_KEY arguments"
+    (let [redacted (local-docker/redact-cmd
+                    ["create" "--env" "AZURE_STORAGE_ACCOUNT_KEY=supersecret=="
+                     "--env" "RESTATE_METADATA_CLIENT__AWS_SECRET_ACCESS_KEY=awssec"
+                     "--env" "GOOGLE_SERVICE_ACCOUNT_KEY={\"private_key\":\"x\"}"
+                     "--env" "RESTATE_ADVERTISED_ADDRESS=http://10.99.1.11:5122"])]
+      (is (not (some #(clojure.string/includes? % "supersecret") redacted)))
+      (is (not (some #(clojure.string/includes? % "awssec") redacted)))
+      (is (not (some #(clojure.string/includes? % "private_key") redacted)))
+      (is (some #(= "AZURE_STORAGE_ACCOUNT_KEY=<redacted>" %) redacted))
+      (is (some #(= "RESTATE_ADVERTISED_ADDRESS=http://10.99.1.11:5122" %) redacted)))))
 
 (deftest parse-partition-processors-and-net-counters-test
   (let [sample (str "Alive partition processors (nodes config v4, partition table v1)\n"
@@ -402,7 +419,15 @@
     (is (nil? (fault/validate-nemesis-compatibility! (assoc opts :nemesis "gcs-commit-drop")
                                                      {:uses-backends #{:gcs}})))
     (is (nil? (fault/validate-nemesis-compatibility! (assoc opts :nemesis "azure-commit-drop")
-                                                     {:uses-backends #{:azure}})))))
+                                                     {:uses-backends #{:azure}})))
+    (is (thrown-with-msg? IllegalArgumentException
+                          #"requires an S3 snapshot workload"
+                          (fault/validate-nemesis-compatibility! (assoc opts :nemesis "snapshot-latest-commit-drop")
+                                                                 {:uses-backends #{:s3}
+                                                                  :metadata-backend {:store :s3}})))
+    (is (nil? (fault/validate-nemesis-compatibility! (assoc opts :nemesis "snapshot-latest-commit-drop")
+                                                     {:uses-backends #{:s3}
+                                                      :metadata-backend {:store :s3-snapshot}})))))
 
 (deftest vo-exclusive-analyzer-test
   (let [good-history [{:process 0 :type :invoke :f :increment :value "a"}
@@ -537,3 +562,103 @@
                                              {:process 2 :type :invoke :f :add :value 2}
                                              {:process 2 :type :ok :f :add :value 2 :node "n3"}]
                                             {}))))))))
+
+(deftest pr42-hardening-regressions-test
+  (testing "Azure SharedKey uses fixed-width two-digit day on single-digit dates"
+    (let [dt (java.time.ZonedDateTime/parse "2026-01-05T09:05:03Z")
+          hdrs (metadata-backend/azure-shared-key-headers
+                {:method :get
+                 :account-name "devstoreaccount1"
+                 :account-key "Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6IFsuFq2UVErCz4I6tq/K1SZFPTOtr/KBHBeksoGMGw=="
+                 :resource-path "/devstoreaccount1/restate-jepsen/snapshots-1/0/latest.json"
+                 :date-time dt})]
+      (is (= "Mon, 05 Jan 2026 09:05:03 GMT" (get hdrs "x-ms-date")))
+      (is (clojure.string/starts-with? (get hdrs "authorization") "SharedKey devstoreaccount1:"))))
+
+  (testing "verify-snapshot-manifest-with-ops! verifies SST size, rejects mismatch, and retries on retention rotation"
+    (let [calls (atom 0)
+          get-fn (fn [k]
+                   (cond
+                     (= k "p/0/latest.json")
+                     (let [n (swap! calls inc)]
+                       (if (= n 1)
+                         {:found? true :body "{\"path\":\"snap1\",\"snapshot_id\":1}"}
+                         {:found? true :body "{\"path\":\"snap2\",\"snapshot_id\":2}"}))
+
+                     (= k "p/0/snap1/metadata.json")
+                     {:found? false :status 404 :not-found? true :error "404"}
+
+                     (= k "p/0/snap2/metadata.json")
+                     {:found? true :body "{\"snapshot_id\":2,\"files\":[{\"name\":\"00001.sst\",\"size\":128}]}"}
+
+                     :else {:found? false :status 404 :not-found? true}))
+          exists-fn (fn [k]
+                      (if (= k "p/0/snap2/00001.sst")
+                        {:found? true :status 200 :content-length 128}
+                        {:found? false :status 404 :not-found? true}))]
+      (is (true? (:found? (metadata-backend/verify-snapshot-manifest-with-ops! get-fn exists-fn "p/0/latest.json")))))
+    (let [get-fn (fn [k]
+                   (case k
+                     "p/0/latest.json" {:found? true :body "{\"path\":\"snap1\",\"snapshot_id\":1}"}
+                     "p/0/snap1/metadata.json" {:found? true :body "{\"snapshot_id\":1,\"files\":[{\"name\":\"00001.sst\",\"size\":128}]}"}))
+          bad-size-exists (fn [_] {:found? true :status 200 :content-length 64})]
+      (is (false? (:found? (metadata-backend/verify-snapshot-manifest-with-ops! get-fn bad-size-exists "p/0/latest.json"))))))
+
+  (testing "vo-exclusive rejects early impossible read before increments and excludes definite failed increments"
+    (let [impossible-history [{:process 0 :type :invoke :f :read :value nil}
+                              {:process 0 :type :ok :f :read :value 2}
+                              {:process 1 :type :invoke :f :increment :value "a"}
+                              {:process 1 :type :ok :f :increment :value {:before 2 :after 3}}
+                              {:process 2 :type :invoke :f :increment :value "b"}
+                              {:process 2 :type :fail :f :increment :value :err}
+                              {:process 3 :type :invoke :f :increment :value "c"}
+                              {:process 3 :type :fail :f :increment :value :err}
+                              {:process 0 :type :invoke :f :read :value nil}
+                              {:process 0 :type :ok :f :read :value 3}]
+          good-witness {:total_enters 2 :total_exits 2 :overlaps []}]
+      (is (false? (:valid? (vo-exclusive/analyze-vo-exclusive impossible-history good-witness))))))
+
+  (testing "vo-exclusive allows same_invocation retry overlap diagnostics while failing cross-invocation overlaps"
+    (let [h [{:process 0 :type :invoke :f :increment :value "a"}
+             {:process 0 :type :ok :f :increment :value {:before 0 :after 1}}
+             {:process 1 :type :invoke :f :read :value nil}
+             {:process 1 :type :ok :f :read :value 1}]]
+      (is (true? (:valid? (vo-exclusive/analyze-vo-exclusive
+                           h {:total_enters 2 :total_exits 2
+                              :overlaps [{:key "k" :same_invocation true :active_invocation_id "inv1" :incoming_invocation_id "inv1"}]}))))
+      (is (false? (:valid? (vo-exclusive/analyze-vo-exclusive
+                            h {:total_enters 2 :total_exits 2
+                               :overlaps [{:key "k" :same_invocation false :active_invocation_id "inv1" :incoming_invocation_id "inv2"}]}))))))
+
+  (testing "idem-ingress reconciles even when side_effect_records is empty and respects :nemesis-name none"
+    (let [h [{:type :ok :f :execute :requested-op-id "k1" :value {:opId "k1" :invocationId "inv1" :effectSeq 1}}]
+          empty-recs-witness {:total_side_effects 1
+                              :duplicate_invocations_for_op []
+                              :multiple_executions_for_op []
+                              :side_effect_records {}}]
+      (is (false? (:valid? (idem-ingress/analyze-idem-ingress h empty-recs-witness)))))
+    (let [h [{:type :ok :f :execute :requested-op-id "k1" :value {:opId "k1" :invocationId "inv1" :effectSeq 1}}]
+          retry-witness {:total_side_effects 2
+                         :duplicate_invocations_for_op []
+                         :multiple_executions_for_op [{:op_id "k1" :invocation_ids ["inv1"] :count 2}]
+                         :side_effect_records {:k1 [{:invocation_id "inv1" :effect_seq 1}]}}]
+      (with-redefs [vo-exclusive/fetch-witness-report (constantly retry-witness)]
+        (is (false? (:valid? (checker/check (idem-ingress/idem-ingress-checker)
+                                            {:nemesis (Object.) :nemesis-name "none"}
+                                            h {}))))
+        (is (true? (:valid? (checker/check (idem-ingress/idem-ingress-checker)
+                                           {:nemesis (Object.) :nemesis-name "zonal-partition"}
+                                           h {})))))))
+
+  (testing "coverage checker fails closed for unchecked snapshot-latest-commit-drop, failed WAL heal, and missing Hyperdisk per-node deltas"
+    (let [check (fn [history] (checker/check (fault/fault-coverage-checker) {} history {}))]
+      (is (false? (:valid? (check [{:process :nemesis :type :info :f :start :value {:fault :snapshot-latest-commit-drop :nodes ["n1"]}}
+                                   {:process :nemesis :type :info :f :stop :value {:healed :snapshot-latest-commit-drop :committed-and-dropped-delta 1
+                                                                                   :manifest-check {:checked? false :valid? true}}}]))))
+      (is (true? (:valid? (check [{:process :nemesis :type :info :f :start :value {:fault :snapshot-latest-commit-drop :nodes ["n1"]}}
+                                  {:process :nemesis :type :info :f :stop :value {:healed :snapshot-latest-commit-drop :committed-and-dropped-delta 1
+                                                                                  :manifest-check {:checked? true :valid? true}}}]))))
+      (is (false? (:valid? (check [{:process :nemesis :type :info :f :start :value {:fault :wal-bitflip-logstore :nodes ["n1"] :action "BITFLIP"}}
+                                   {:process :nemesis :type :info :f :stop :value {:healed :wal-bitflip-logstore :verified-healed? false}}]))))
+      (is (false? (:valid? (check [{:process :nemesis :type :info :f :start :value {:fault :hyperdisk-leader-stall :nodes ["n1"]}}
+                                   {:process :nemesis :type :info :f :stop :value {:healed :hyperdisk-leader-stall :paused-ops-delta 2 :blocked-ms-delta 5000 :in-flight-paused 0}}])))))))

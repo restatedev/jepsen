@@ -117,36 +117,54 @@ function handleListV2(
 ) {
   const prefix = params.get("prefix") ?? "";
   const delimiter = params.get("delimiter") ?? "";
-  const startAfter = params.get("start-after") ?? params.get("continuation-token") ?? "";
-  const maxKeys = Math.max(1, Number(params.get("max-keys") ?? "1000"));
+  // continuation-token takes precedence over start-after per S3/GCS ListObjectsV2 spec.
+  const cursor = params.get("continuation-token") ?? params.get("start-after") ?? "";
+  const rawMaxKeys = params.get("max-keys");
+  let maxKeys = 1000;
+  if (rawMaxKeys !== null) {
+    if (!/^\d+$/.test(rawMaxKeys) || Number(rawMaxKeys) < 1) {
+      return sendXmlError(res, 400, "InvalidArgument", `Invalid max-keys: ${rawMaxKeys}`);
+    }
+    maxKeys = Number(rawMaxKeys);
+  }
 
   const allKeys = Array.from(bucket.keys())
-    .filter((k) => k.startsWith(prefix) && (!startAfter || k > startAfter))
+    .filter((k) => k.startsWith(prefix))
     .sort();
 
-  const contents: StoredObject[] = [];
-  const commonPrefixes = new Set<string>();
+  const seenPrefixes = new Set<string>();
+  const entries: Array<{ sortKey: string; kind: "object"; obj: StoredObject } | { sortKey: string; kind: "prefix" }> = [];
 
   for (const k of allKeys) {
     if (delimiter) {
       const rest = k.slice(prefix.length);
       const idx = rest.indexOf(delimiter);
       if (idx !== -1) {
-        commonPrefixes.add(prefix + rest.slice(0, idx + delimiter.length));
+        const cp = prefix + rest.slice(0, idx + delimiter.length);
+        if (!seenPrefixes.has(cp)) {
+          seenPrefixes.add(cp);
+          if (!cursor || cp > cursor) {
+            entries.push({ sortKey: cp, kind: "prefix" });
+          }
+        }
         continue;
       }
     }
-    const obj = bucket.get(k);
-    if (obj) contents.push(obj);
+    if (!cursor || k > cursor) {
+      const obj = bucket.get(k);
+      if (obj) entries.push({ sortKey: k, kind: "object", obj });
+    }
   }
 
-  const sliced = contents.slice(0, maxKeys);
-  const isTruncated = contents.length > maxKeys;
-  const nextToken = isTruncated ? sliced[sliced.length - 1].key : "";
+  entries.sort((a, b) => (a.sortKey < b.sortKey ? -1 : a.sortKey > b.sortKey ? 1 : 0));
+  const sliced = entries.slice(0, maxKeys);
+  const isTruncated = entries.length > maxKeys;
+  const nextToken = isTruncated ? sliced[sliced.length - 1].sortKey : "";
 
   const contentsXml = sliced
+    .filter((e): e is { sortKey: string; kind: "object"; obj: StoredObject } => e.kind === "object")
     .map(
-      (o) =>
+      ({ obj: o }) =>
         `<Contents>` +
         `<Key>${xmlEscape(o.key)}</Key>` +
         `<Generation>${o.generation}</Generation>` +
@@ -157,9 +175,9 @@ function handleListV2(
     )
     .join("");
 
-  const prefixesXml = Array.from(commonPrefixes)
-    .sort()
-    .map((p) => `<CommonPrefixes><Prefix>${xmlEscape(p)}</Prefix></CommonPrefixes>`)
+  const prefixesXml = sliced
+    .filter((e): e is { sortKey: string; kind: "prefix" } => e.kind === "prefix")
+    .map((p) => `<CommonPrefixes><Prefix>${xmlEscape(p.sortKey)}</Prefix></CommonPrefixes>`)
     .join("");
 
   const xml =
@@ -221,6 +239,7 @@ const server = http.createServer(async (req, res) => {
       if (!obj) return sendJson(res, 404, { error: { code: 404, message: "not found" } });
       if (params.get("alt") === "media") {
         res.writeHead(200, {
+          ...obj.extraHeaders,
           "content-type": obj.contentType,
           "content-length": obj.body.length,
           etag: obj.etag,
@@ -296,13 +315,36 @@ const server = http.createServer(async (req, res) => {
     // Multipart upload complete: POST /{bucket}/{key}?uploadId=...
     if (method === "POST" && params.has("uploadId")) {
       const uploadId = params.get("uploadId")!;
-      await readBody(req);
+      const reqBody = (await readBody(req)).toString("utf8");
       const mp = multiparts.get(uploadId);
-      if (!mp) return sendXmlError(res, 404, "NoSuchUpload", "Multipart upload not found");
-      const sortedParts = Array.from(mp.parts.entries())
-        .sort(([a], [b]) => a - b)
-        .map(([, p]) => p.body);
-      const fullBody = Buffer.concat(sortedParts);
+      if (!mp || mp.bucket !== bucketName || mp.key !== key) {
+        return sendXmlError(res, 404, "NoSuchUpload", "Multipart upload not found");
+      }
+      const partMatches = Array.from(
+        reqBody.matchAll(/<Part>\s*[\s\S]*?<PartNumber>(\d+)<\/PartNumber>[\s\S]*?<ETag>([^<]+)<\/ETag>[\s\S]*?<\/Part>/g),
+      );
+      let assembledParts: Buffer[];
+      if (partMatches.length > 0) {
+        assembledParts = [];
+        for (const m of partMatches) {
+          const partNum = Number(m[1]);
+          const expectedEtag = m[2].trim().replace(/^&quot;|&quot;$/g, "\"").replace(/^"|"$/g, "");
+          const stored = mp.parts.get(partNum);
+          if (!stored) {
+            return sendXmlError(res, 400, "InvalidPart", `Part ${partNum} not uploaded`);
+          }
+          const storedEtag = stored.etag.replace(/^"|"$/g, "");
+          if (expectedEtag && storedEtag !== expectedEtag) {
+            return sendXmlError(res, 400, "InvalidPart", `ETag mismatch for part ${partNum}`);
+          }
+          assembledParts.push(stored.body);
+        }
+      } else {
+        assembledParts = Array.from(mp.parts.entries())
+          .sort(([a], [b]) => a - b)
+          .map(([, p]) => p.body);
+      }
+      const fullBody = Buffer.concat(assembledParts);
       const generation = String(++nextGen);
       const etag = md5Etag(fullBody);
       const lastModified = new Date().toUTCString();
@@ -338,7 +380,9 @@ const server = http.createServer(async (req, res) => {
       const uploadId = params.get("uploadId")!;
       const partNumber = Number(params.get("partNumber")!);
       const mp = multiparts.get(uploadId);
-      if (!mp) return sendXmlError(res, 404, "NoSuchUpload", "Multipart upload not found");
+      if (!mp || mp.bucket !== bucketName || mp.key !== key) {
+        return sendXmlError(res, 404, "NoSuchUpload", "Multipart upload not found");
+      }
       const body = await readBody(req);
       const etag = md5Etag(body);
       mp.parts.set(partNumber, { body, etag });
@@ -374,6 +418,8 @@ const server = http.createServer(async (req, res) => {
       }
 
       let finalBody = body;
+      let contentType = String(req.headers["content-type"] ?? "application/octet-stream");
+      let extraHeaders = extractPreservedHeaders(req.headers);
       const copySource = req.headers["x-goog-copy-source"];
       if (copySource) {
         const src = String(Array.isArray(copySource) ? copySource[0] : copySource);
@@ -381,13 +427,13 @@ const server = http.createServer(async (req, res) => {
         const srcObj = buckets.get(srcBucketName)?.get(srcKey);
         if (!srcObj) return sendXmlError(res, 404, "NoSuchKey", "Copy source not found");
         finalBody = Buffer.from(srcObj.body);
+        if (!req.headers["content-type"]) contentType = srcObj.contentType;
+        extraHeaders = { ...srcObj.extraHeaders, ...extraHeaders };
       }
 
       const generation = String(++nextGen);
       const etag = md5Etag(finalBody);
       const lastModified = new Date().toUTCString();
-      const contentType = String(req.headers["content-type"] ?? "application/octet-stream");
-      const extraHeaders = extractPreservedHeaders(req.headers);
       bucket.set(key, {
         key,
         body: finalBody,
@@ -416,10 +462,23 @@ const server = http.createServer(async (req, res) => {
 
       const rangeHeader = req.headers["range"];
       if (method === "GET" && rangeHeader) {
-        const m = String(rangeHeader).match(/^bytes=(\d+)-(\d*)$/);
-        if (m) {
-          const start = Number(m[1]);
-          const end = m[2] ? Math.min(Number(m[2]), obj.body.length - 1) : obj.body.length - 1;
+        const rangeStr = String(rangeHeader).trim();
+        const m = rangeStr.match(/^bytes=(\d+)-(\d*)$/);
+        const suffixM = rangeStr.match(/^bytes=-(\d+)$/);
+        if (m || suffixM) {
+          let start: number;
+          let end: number;
+          if (m) {
+            start = Number(m[1]);
+            end = m[2] ? Math.min(Number(m[2]), obj.body.length - 1) : obj.body.length - 1;
+          } else {
+            const suffixLen = Number(suffixM![1]);
+            if (suffixLen <= 0 || obj.body.length === 0) {
+              return sendXmlError(res, 416, "InvalidRange", "Requested range not satisfiable");
+            }
+            start = Math.max(0, obj.body.length - suffixLen);
+            end = obj.body.length - 1;
+          }
           if (start >= obj.body.length || start > end) {
             return sendXmlError(res, 416, "InvalidRange", "Requested range not satisfiable");
           }
@@ -463,6 +522,9 @@ const server = http.createServer(async (req, res) => {
 
     return sendXmlError(res, 405, "MethodNotAllowed", `Unsupported method ${method}`);
   } catch (err) {
+    if (err instanceof URIError) {
+      return sendXmlError(res, 400, "InvalidURI", `Malformed percent-encoding: ${err.message}`);
+    }
     return sendXmlError(res, 500, "InternalError", err instanceof Error ? err.message : String(err));
   }
 });
