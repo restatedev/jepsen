@@ -655,6 +655,9 @@
       (is (false? (:valid? (check [{:process :nemesis :type :info :f :start :value {:fault :snapshot-latest-commit-drop :nodes ["n1"]}}
                                    {:process :nemesis :type :info :f :stop :value {:healed :snapshot-latest-commit-drop :committed-and-dropped-delta 1
                                                                                    :manifest-check {:checked? false :valid? true}}}]))))
+      (is (false? (:valid? (check [{:process :nemesis :type :info :f :start :value {:fault :snapshot-latest-commit-drop :nodes ["n1"]}}
+                                   {:process :nemesis :type :info :f :stop :value {:healed :snapshot-latest-commit-drop :committed-and-dropped-delta 1
+                                                                                   :manifest-check {:checked? true}}}]))))
       (is (true? (:valid? (check [{:process :nemesis :type :info :f :start :value {:fault :snapshot-latest-commit-drop :nodes ["n1"]}}
                                   {:process :nemesis :type :info :f :stop :value {:healed :snapshot-latest-commit-drop :committed-and-dropped-delta 1
                                                                                   :manifest-check {:checked? true :valid? true}}}]))))

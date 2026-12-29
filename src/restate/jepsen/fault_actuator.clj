@@ -1085,19 +1085,17 @@
            pre-kill-pending (reduce + 0 (map #(get-in pre-crash [% :lazyfs_pending] 0) targets))]
        ;; Power-cut order: SIGKILL disk-fault-fs FIRST so in-flight FUSE fsyncs cannot finish
        ;; flushing their RAM writeback cache while PID 1 waits in kernel FUSE D-state; then
-       ;; immediately SIGKILL the containers. Because disk-fault-fs synchronously persists
-       ;; stats.json on every buffer/flush transition, the post-kill volume stats.json records
-       ;; the exact un-fsynced writes genuinely lost in RAM at power loss.
-       (doseq [c containers]
-         (docker-try "exec" c "sh" "-c" "kill -9 $(cat /run/disk-fault/pid) 2>/dev/null || true"))
-       ;; Tolerate containers that already exited between FUSE kill and docker kill.
-       (doseq [c containers]
-         (let [{:keys [exit err]} (docker-try "kill" "-s" "KILL" c)]
-           (when (and (not (zero? exit))
-                      (not (re-find #"(?i)is not running" (or err ""))))
-             (throw (ex-info (str "docker kill failed for " c ": " (str/trim err))
-                             {:container c :exit exit :err err})))))
+       ;; immediately SIGKILL the containers. Wrap the ENTIRE destructive sequence in try/finally
+       ;; so both containers are always restarted and reattached even if kill or telemetry fails.
        (let [post-kill (try
+                         (doseq [c containers]
+                           (docker-try "exec" c "sh" "-c" "kill -9 $(cat /run/disk-fault/pid) 2>/dev/null || true"))
+                         (doseq [c containers]
+                           (let [{:keys [exit err]} (docker-try "kill" "-s" "KILL" c)]
+                             (when (and (not (zero? exit))
+                                        (not (re-find #"(?i)is not running" (or err ""))))
+                               (throw (ex-info (str "docker kill failed for " c ": " (str/trim err))
+                                               {:container c :exit exit :err err})))))
                          (into {} (map (fn [n] [n (read-persisted-volume-stats test n)]) targets))
                          (finally
                            (doseq [n targets]
@@ -1470,11 +1468,12 @@
                      (:faulted-delta stop-val 0) ")"))
           (and (= :snapshot-latest-commit-drop fault)
                (pos? dropped)
-               (not (:checked? mc)))
-          (conj (str fault " dropped a confirmed latest.json commit but manifest verification did not run ("
+               (not (and (true? (:checked? mc)) (true? (:valid? mc)))))
+          (conj (str fault " dropped a confirmed latest.json commit without passing manifest verification ("
                      (pr-str mc) ")"))
           (and (#{:snapshot-latest-commit-drop :gcs-commit-drop :azure-commit-drop} fault)
-               (false? (:valid? mc)))
+               (true? (:checked? mc))
+               (not (true? (:valid? mc))))
           (conj (str fault " produced dangling or unverifiable snapshot manifest: "
                      (pr-str (:errors mc))))))
 

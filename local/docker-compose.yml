@@ -11,13 +11,13 @@ services:
       ROOT_ACCESS_KEY: ${JEPSEN_AWS_ACCESS_KEY_ID:-jepsen}
       ROOT_SECRET_KEY: ${JEPSEN_AWS_SECRET_ACCESS_KEY:-jepsen-secret}
       VGW_REGION: ${JEPSEN_AWS_REGION:-us-east-1}
-    # Use a sidecar metadata directory + local lock mode so conditional PUTs (If-Match / If-None-Match)
-    # work reliably across Linux overlayfs and macOS Docker VMs without requiring filesystem xattrs.
+    # Use native POSIX xattrs on the Docker volume so object data and Content-Encoding metadata
+    # publish atomically via rename() (avoiding non-atomic two-file sidecar races under concurrent CAS).
     entrypoint: ["/bin/sh", "-ec"]
     command:
       - |
-        mkdir -p /data/buckets /data/meta
-        exec versitygw --port :7070 posix --sidecar /data/meta --object-lock-mode local /data/buckets
+        mkdir -p /data/buckets
+        exec versitygw --port :7070 posix --object-lock-mode local /data/buckets
     ports:
       - "127.0.0.1:${JEPSEN_S3_PORT:-29000}:7070"
     volumes:

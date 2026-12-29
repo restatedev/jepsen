@@ -607,6 +607,7 @@ async function up() {
   ensureFaultPlaneImages();
   execFileSync("docker", ["compose", "-p", clusterId, "-f", composeFile, "up", "-d"], {
     cwd: repoRoot,
+    env: { ...process.env, JEPSEN_MESH_PREFIX: meshPrefix },
     stdio: "inherit",
   });
   // Ensure the mgmt network exists even though compose only attaches services to mesh.
@@ -676,6 +677,7 @@ function down() {
   removeRestateContainers();
   execFileSync("docker", ["compose", "-p", clusterId, "-f", composeFile, "down", "-v", "--remove-orphans"], {
     cwd: repoRoot,
+    env: { ...process.env, JEPSEN_MESH_PREFIX: meshPrefix },
     stdio: "inherit",
   });
   runDocker(["network", "rm", mgmtNetwork], true);

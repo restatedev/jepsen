@@ -61,6 +61,7 @@ const controlPort = Number(process.env.CONTROL_PORT ?? "9990");
 
 let rules: FaultRule[] = [];
 let statsGen = 0;
+let ruleGen = 0;
 const activeBlackholes = new Set<() => void>();
 
 function freshStats() {
@@ -78,6 +79,12 @@ let stats = freshStats();
 
 function bumpStat(reqGen: number, fn: () => void) {
   if (reqGen === statsGen) {
+    fn();
+  }
+}
+
+function bumpFaultStat(reqGen: number, reqRuleGen: number, fn: () => void) {
+  if (reqGen === statsGen && reqRuleGen === ruleGen) {
     fn();
   }
 }
@@ -286,9 +293,10 @@ function forwardRequest(
   req: http.IncomingMessage,
   body: Buffer,
   res: http.ServerResponse,
-  opts: { commitThenDrop?: boolean; truncate?: boolean; reqStatsGen?: number } = {},
+  opts: { commitThenDrop?: boolean; truncate?: boolean; reqStatsGen?: number; reqRuleGen?: number } = {},
 ) {
   const reqGen = opts.reqStatsGen ?? statsGen;
+  const reqRuleGen = opts.reqRuleGen ?? ruleGen;
   const upstreamReq = http.request(
     {
       hostname: upstreamHost,
@@ -309,7 +317,7 @@ function forwardRequest(
             if (settled) return;
             settled = true;
             if (countCommit) {
-              bumpStat(reqGen, () => {
+              bumpFaultStat(reqGen, reqRuleGen, () => {
                 stats.faulted++;
                 stats.committed_and_dropped++;
                 stats.by_action["commit_then_drop"] = (stats.by_action["commit_then_drop"] ?? 0) + 1;
@@ -335,7 +343,7 @@ function forwardRequest(
         upstreamRes.on("data", (chunk: Buffer) => {
           if (!truncated && chunk.length > 0) {
             truncated = true;
-            bumpStat(reqGen, () => {
+            bumpFaultStat(reqGen, reqRuleGen, () => {
               stats.faulted++;
               stats.by_action["truncate"] = (stats.by_action["truncate"] ?? 0) + 1;
             });
@@ -350,10 +358,10 @@ function forwardRequest(
           if (!truncated && !res.writableEnded) res.end();
         });
         upstreamRes.on("aborted", () => {
-          if (!res.writableEnded) res.destroy();
+          if (!truncated && !res.writableEnded) res.destroy();
         });
         upstreamRes.on("error", () => {
-          if (!res.writableEnded) res.destroy();
+          if (!truncated && !res.writableEnded) res.destroy();
         });
         return;
       }
@@ -385,6 +393,7 @@ function forwardRequest(
 function createProxyServer(backend: Backend, upstreamHost: string, upstreamPort: number): http.Server {
   return http.createServer(async (req, res) => {
     const reqGen = statsGen;
+    const reqRuleGen = ruleGen;
     const sourceIp = normalizeIp(req.socket.remoteAddress);
     const method = (req.method ?? "GET").toUpperCase();
     const urlPath = req.url ?? "/";
@@ -405,13 +414,13 @@ function createProxyServer(backend: Backend, upstreamHost: string, upstreamPort:
     const amzTarget = String(req.headers["x-amz-target"] ?? "");
     const rule = matchRule(backend, sourceIp, method, urlPath, amzTarget);
     if (!rule) {
-      forwardRequest(upstreamHost, upstreamPort, req, body, res, { reqStatsGen: reqGen });
+      forwardRequest(upstreamHost, upstreamPort, req, body, res, { reqStatsGen: reqGen, reqRuleGen });
       return;
     }
 
     switch (rule.action) {
       case "error":
-        bumpStat(reqGen, () => {
+        bumpFaultStat(reqGen, reqRuleGen, () => {
           stats.faulted++;
           stats.by_action["error"] = (stats.by_action["error"] ?? 0) + 1;
         });
@@ -419,7 +428,7 @@ function createProxyServer(backend: Backend, upstreamHost: string, upstreamPort:
         return;
 
       case "reset":
-        bumpStat(reqGen, () => {
+        bumpFaultStat(reqGen, reqRuleGen, () => {
           stats.faulted++;
           stats.by_action["reset"] = (stats.by_action["reset"] ?? 0) + 1;
         });
@@ -427,7 +436,7 @@ function createProxyServer(backend: Backend, upstreamHost: string, upstreamPort:
         return;
 
       case "blackhole": {
-        bumpStat(reqGen, () => {
+        bumpFaultStat(reqGen, reqRuleGen, () => {
           stats.faulted++;
           stats.by_action["blackhole"] = (stats.by_action["blackhole"] ?? 0) + 1;
         });
@@ -448,7 +457,7 @@ function createProxyServer(backend: Backend, upstreamHost: string, upstreamPort:
       }
 
       case "delay": {
-        bumpStat(reqGen, () => {
+        bumpFaultStat(reqGen, reqRuleGen, () => {
           stats.faulted++;
           stats.by_action["delay"] = (stats.by_action["delay"] ?? 0) + 1;
         });
@@ -457,16 +466,24 @@ function createProxyServer(backend: Backend, upstreamHost: string, upstreamPort:
         const waitMs = Math.max(0, Math.round(base + (Math.random() * 2 - 1) * jitter));
         await new Promise<void>((resolve) => setTimeout(resolve, waitMs));
         if (req.socket.destroyed) return;
-        forwardRequest(upstreamHost, upstreamPort, req, body, res, { reqStatsGen: reqGen });
+        forwardRequest(upstreamHost, upstreamPort, req, body, res, { reqStatsGen: reqGen, reqRuleGen });
         return;
       }
 
       case "commit_then_drop":
-        forwardRequest(upstreamHost, upstreamPort, req, body, res, { commitThenDrop: true, reqStatsGen: reqGen });
+        forwardRequest(upstreamHost, upstreamPort, req, body, res, {
+          commitThenDrop: true,
+          reqStatsGen: reqGen,
+          reqRuleGen,
+        });
         return;
 
       case "truncate":
-        forwardRequest(upstreamHost, upstreamPort, req, body, res, { truncate: true, reqStatsGen: reqGen });
+        forwardRequest(upstreamHost, upstreamPort, req, body, res, {
+          truncate: true,
+          reqStatsGen: reqGen,
+          reqRuleGen,
+        });
         return;
     }
   });
@@ -496,6 +513,7 @@ const controlServer = http.createServer(async (req, res) => {
       return json(200, { ok: true, stats });
     }
     if (path === "/rules" && method === "DELETE") {
+      ruleGen++;
       rules = [];
       cancelActiveBlackholes();
       if (parsedUrl.searchParams.get("reset_stats") === "1") {
@@ -508,6 +526,7 @@ const controlServer = http.createServer(async (req, res) => {
       const raw = (await readBody(req)).toString("utf8");
       const parsed = JSON.parse(raw) as FaultRule | { rules: FaultRule[] };
       const incoming = "rules" in parsed && Array.isArray(parsed.rules) ? parsed.rules : [parsed as FaultRule];
+      ruleGen++;
       if (method === "PUT") {
         rules = incoming;
       } else {

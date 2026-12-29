@@ -320,29 +320,29 @@ const server = http.createServer(async (req, res) => {
       if (!mp || mp.bucket !== bucketName || mp.key !== key) {
         return sendXmlError(res, 404, "NoSuchUpload", "Multipart upload not found");
       }
-      const partMatches = Array.from(
-        reqBody.matchAll(/<Part>\s*[\s\S]*?<PartNumber>(\d+)<\/PartNumber>[\s\S]*?<ETag>([^<]+)<\/ETag>[\s\S]*?<\/Part>/g),
-      );
-      let assembledParts: Buffer[];
-      if (partMatches.length > 0) {
-        assembledParts = [];
-        for (const m of partMatches) {
-          const partNum = Number(m[1]);
-          const expectedEtag = m[2].trim().replace(/^&quot;|&quot;$/g, "\"").replace(/^"|"$/g, "");
-          const stored = mp.parts.get(partNum);
-          if (!stored) {
-            return sendXmlError(res, 400, "InvalidPart", `Part ${partNum} not uploaded`);
-          }
-          const storedEtag = stored.etag.replace(/^"|"$/g, "");
-          if (expectedEtag && storedEtag !== expectedEtag) {
-            return sendXmlError(res, 400, "InvalidPart", `ETag mismatch for part ${partNum}`);
-          }
-          assembledParts.push(stored.body);
+      const partBlocks = Array.from(reqBody.matchAll(/<Part\b[^>]*>([\s\S]*?)<\/Part>/g));
+      if (partBlocks.length === 0) {
+        return sendXmlError(res, 400, "MalformedXML", "CompleteMultipartUpload must include at least one <Part>");
+      }
+      const assembledParts: Buffer[] = [];
+      for (const block of partBlocks) {
+        const inner = block[1];
+        const numMatch = inner.match(/<PartNumber>\s*(\d+)\s*<\/PartNumber>/);
+        const etagMatch = inner.match(/<ETag>\s*([^<]+?)\s*<\/ETag>/);
+        if (!numMatch || !etagMatch) {
+          return sendXmlError(res, 400, "MalformedXML", "Each <Part> must contain <PartNumber> and <ETag>");
         }
-      } else {
-        assembledParts = Array.from(mp.parts.entries())
-          .sort(([a], [b]) => a - b)
-          .map(([, p]) => p.body);
+        const partNum = Number(numMatch[1]);
+        const expectedEtag = etagMatch[1].trim().replace(/^&quot;|&quot;$/g, "\"").replace(/^"|"$/g, "");
+        const stored = mp.parts.get(partNum);
+        if (!stored) {
+          return sendXmlError(res, 400, "InvalidPart", `Part ${partNum} not uploaded`);
+        }
+        const storedEtag = stored.etag.replace(/^"|"$/g, "");
+        if (storedEtag !== expectedEtag) {
+          return sendXmlError(res, 400, "InvalidPart", `ETag mismatch for part ${partNum}`);
+        }
+        assembledParts.push(stored.body);
       }
       const fullBody = Buffer.concat(assembledParts);
       const generation = String(++nextGen);

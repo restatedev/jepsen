@@ -234,12 +234,17 @@
                      missing-files (vec (remove :found? file-checks))
                      size-mismatches (vec (filter (fn [{:keys [found? expected-size actual-size]}]
                                                     (and found?
-                                                         (number? expected-size)
-                                                         (number? actual-size)
-                                                         (not= (long expected-size) (long actual-size))))
+                                                         (or (and (some? expected-size) (not (number? expected-size)))
+                                                             (and (number? expected-size)
+                                                                  (number? actual-size)
+                                                                  (not= (long expected-size) (long actual-size))))))
                                                   file-checks))]
                  (cond
-                   (and (some? snap-id) (some? meta-snap-id) (not= snap-id meta-snap-id))
+                   (nil? snap-id)
+                   {:found? false :key latest-key
+                    :error (str latest-key " missing :snapshot_id field")}
+
+                   (and (some? meta-snap-id) (not= snap-id meta-snap-id))
                    {:found? false :key meta-key
                     :error (str "snapshot_id mismatch between latest.json (" snap-id
                                 ") and metadata.json (" meta-snap-id ")")}
@@ -345,17 +350,24 @@
       (#{:s3-snapshot :gcs-snapshot :azure-snapshot} store)
       (when-let [{:keys [get-fn exists-fn]} (snapshot-ops-for-test test backend)]
         (let [keys (snapshot-latest-keys backend)
-              any-existing? (some #(:found? (exists-fn %)) keys)]
-          (when-not any-existing?
-            (trigger-snapshot! test node))
-          (let [results (mapv #(verify-snapshot-manifest-with-ops! get-fn exists-fn %) keys)
-                failed (filter (complement :found?) results)]
-            (if (empty? failed)
-              {:found? true
-               :verified-keys keys
-               :verified-snapshots (mapv :snapshot-id results)}
-              {:found? false
-               :error (str/join "; " (map :error failed))}))))
+              probes (mapv (fn [k] (assoc (exists-fn k) :key k)) keys)
+              probe-errors (vec (filter (fn [p] (and (not (:found? p)) (not (:not-found? p)))) probes))]
+          (if (seq probe-errors)
+            {:found? false
+             :error (str "Snapshot existence probe failed before verification: "
+                         (str/join "; " (map :error probe-errors)))}
+            (do
+              ;; Only trigger a fresh snapshot when every partition's latest.json is confirmed 404.
+              (when (every? :not-found? probes)
+                (trigger-snapshot! test node))
+              (let [results (mapv #(verify-snapshot-manifest-with-ops! get-fn exists-fn %) keys)
+                    failed (filter (complement :found?) results)]
+                (if (empty? failed)
+                  {:found? true
+                   :verified-keys keys
+                   :verified-snapshots (mapv :snapshot-id results)}
+                  {:found? false
+                   :error (str/join "; " (map :error failed))}))))))
 
       (= :gcs store)
       (when-let [endpoint (get-in test [:cluster-manifest :backends :gcs :direct_endpoint])]
