@@ -10,6 +10,7 @@
 (ns restate.jepsen
   (:require
    [clojure.java.io :as io]
+   [clojure.java.shell :as sh]
    [clojure.string :as str]
    [clojure.tools.logging :refer [info]]
    [jepsen
@@ -22,12 +23,17 @@
     [tests :as tests]]
    [jepsen.checker.timeline :as timeline]
    [jepsen.control.util :as cu]
+   [restate.jepsen.cluster-manifest :as manifest]
+   [restate.jepsen.fault-actuator :as fault]
+   [restate.jepsen.idem-ingress :as idem-ingress]
+   [restate.jepsen.local-docker :as local-docker]
    [restate.jepsen.metadata-backend :as metadata-backend]
    [restate.jepsen.os :as os]
    [restate.jepsen.register-metadata-store :as register-mds]
    [restate.jepsen.register-virtual-object :as register-vo]
    [restate.jepsen.set-metadata-store :as set-mds]
    [restate.jepsen.set-virtual-object :as set-vo]
+   [restate.jepsen.vo-exclusive :as vo-exclusive]
    [restate.util :as u])
   (:import
    (java.nio.file Files)
@@ -148,7 +154,7 @@
             :run
             (str "--pull=" (if (:image-tarball test)
                              "never"
-                             (:image-pull opts)))
+                             (or (:image-pull opts) "always")))
 
             :--name=restate
             :--restart "unless-stopped"
@@ -249,6 +255,10 @@
    "set-mds-ddb"   set-mds/workload-ddb
    "set-vo"        set-vo/workload
    "set-vo-s3"     set-vo/workload-s3
+   "set-vo-gcs"    set-vo/workload-gcs
+   "set-vo-az"     set-vo/workload-az
+   "vo-exclusive"  vo-exclusive/workload
+   "idem-ingress"  idem-ingress/workload
    "register-mds"  register-mds/workload
    "register-vo"   register-vo/workload})
 
@@ -283,6 +293,13 @@
                             (fn stop [_t _n] [:no-op]))
    "partition-random-node" (nemesis/partition-random-node)})
 
+(defn- gnuplot-available?
+  "Returns true when the gnuplot binary is available on PATH for jepsen.checker/perf."
+  []
+  (try
+    (zero? (:exit (sh/sh "which" "gnuplot")))
+    (catch Exception _ false)))
+
 (defn restate-test
   "Given an options map from the command line runner (e.g. :nodes, :ssh,
   :concurrency ...), constructs a test map. Special options:
@@ -292,8 +309,12 @@
       :ops-per-key  Maximum number of operations allowed on any given key.
       :workload     Type of workload.
       :nemesis      Nemesis to apply."
-  [opts]
-  (let [;; Runs share external buckets and tables, so the id must not collide across runs
+  [raw-opts]
+  (let [opts (if-let [manifest-path (:cluster-manifest-file raw-opts)]
+               (manifest/apply-manifest raw-opts (manifest/load-manifest manifest-path))
+               raw-opts)
+        local-docker? (manifest/local-docker? opts)
+        ;; Runs share external buckets and tables, so the id must not collide across runs
         ;; that start in the same second.
         unique-id (str (.format (java.text.SimpleDateFormat. "yyyyMMdd'T'HHmmss") (java.util.Date.))
                        "-" (format "%06x" (rand-int 0x1000000)))
@@ -302,36 +323,71 @@
         _ (when (< rate (:rate opts))
             (info "Workload" (:workload opts) "caps --rate" (:rate opts) "at" rate))
         backend (:metadata-backend workload)
-        base-nemesis (get nemeses (:nemesis opts))
+        base-nemesis (let [pool (if local-docker? local-docker/nemeses nemeses)
+                           n (get pool (:nemesis opts))]
+                       (when (nil? n)
+                         (throw (IllegalArgumentException.
+                                 (str "Nemesis " (:nemesis opts)
+                                      " requires --cluster-manifest with the local fault plane"))))
+                       n)
+        _ (when local-docker?
+            (fault/validate-nemesis-compatibility! opts workload))
+        nemesis-active? (not= (:nemesis opts) "none")
+        nemesis-interval (or (:nemesis-interval opts) 5)
+        post-heal-gen (or (:post-heal-generator workload) (:generator workload))
+        final-read-gen (:final-read-generator workload)
+        extra-env (:restate-env opts)
+        workload-opts (if (seq extra-env)
+                        (update (:workload-opts workload) :additional-env merge extra-env)
+                        (:workload-opts workload))
         workload-generator (if (or
-                                (= (:nemesis opts) "none")
+                                (not nemesis-active?)
                                 (nil? (:heal-time workload)))
-                             (->> (:generator workload)
-                                  (gen/stagger (/ rate))
-                                  (gen/time-limit (:time-limit opts))
-                                  (gen/clients))
-                             (gen/phases
-                              (->> (:generator workload)
-                                   (gen/stagger (/ rate))
-                                   (gen/nemesis (cycle [(gen/sleep 5) {:type :info, :f :start}
-                                                        (gen/sleep 5) {:type :info, :f :stop}]))
-                                   (gen/time-limit (:time-limit opts)))
-                              (gen/log "Healing cluster")
-                              (gen/once (gen/nemesis [{:type :info, :f :stop}]))
-                              (gen/log "Running post-heal workload")
-                              (->> (:generator workload)
-                                   (gen/stagger (/ rate))
-                                   (gen/time-limit (:heal-time workload)))))]
+                             (cond-> (->> (:generator workload)
+                                          (gen/stagger (/ rate))
+                                          (gen/time-limit (:time-limit opts))
+                                          (gen/clients))
+                               final-read-gen
+                               (as-> g (gen/phases g
+                                                   (gen/log "Running final read-only verification")
+                                                   (->> final-read-gen
+                                                        (gen/stagger (/ rate))
+                                                        (gen/time-limit 3)
+                                                        (gen/clients)))))
+                             (apply gen/phases
+                                    (cond-> [(->> (:generator workload)
+                                                  (gen/stagger (/ rate))
+                                                  (gen/nemesis (cycle [(gen/sleep nemesis-interval) {:type :info, :f :start}
+                                                                       (gen/sleep nemesis-interval) {:type :info, :f :stop}]))
+                                                  (gen/time-limit (:time-limit opts)))
+                                             (gen/log "Healing cluster")
+                                             (gen/once (gen/nemesis [{:type :info, :f :stop}]))
+                                             (gen/log "Running post-heal workload")
+                                             (->> post-heal-gen
+                                                  (gen/stagger (/ rate))
+                                                  (gen/time-limit (:heal-time workload))
+                                                  (gen/clients))]
+                                      final-read-gen
+                                      (into [(gen/log "Running final read-only verification")
+                                             (->> final-read-gen
+                                                  (gen/stagger (/ rate))
+                                                  (gen/time-limit 3)
+                                                  (gen/clients))]))))]
     (merge tests/noop-test
            opts
            {:restate-config-toml "restate-server.toml"}
-           (:workload-opts workload)
-           (if (not (:dummy? (:ssh opts))) {:os os/os} nil)
+           workload-opts
+           (if (and (not local-docker?) (not (:dummy? (:ssh opts)))) {:os os/os} nil)
            {:pure-generators true
             :rate            rate
             :name            (str "restate-" (name (:workload opts)))
+            :nemesis-name    (:nemesis opts)
             :cluster-name    (str "jepsen-" unique-id)
-            :db              (cluster-setup (restate opts) (app-server opts))
+            :uses-backends   (or (:uses-backends workload) #{})
+            :metadata-backend backend
+            :db              (if local-docker?
+                               (local-docker/db opts)
+                               (cluster-setup (restate opts) (app-server opts)))
             :barrier         (java.util.concurrent.CyclicBarrier. (u/restate-server-node-count opts))
             :client          (:client workload)
             :nemesis         (if backend
@@ -343,11 +399,12 @@
                                            metadata-backend/final-phase)
                                workload-generator)
             :checker         (checker/compose
-                              (cond-> {:perf       (checker/perf)
-                                       :stats      (checker/stats)
+                              (cond-> {:stats      (checker/stats)
                                        :exceptions (checker/unhandled-exceptions)
                                        :timeline   (timeline/html)
                                        :workload   (:checker workload)}
+                                (gnuplot-available?) (assoc :perf (checker/perf))
+                                nemesis-active? (assoc :fault-coverage (fault/fault-coverage-checker))
                                 backend (assoc :metadata-backend (metadata-backend/checker backend))))
             :logging {:console false}})))
 
@@ -356,15 +413,31 @@
   [["-i" "--image STRING" "Restate container version"
     :default "ghcr.io/restatedev/restate:main"]
    [nil "--image-tarball STRING" "Restate container local path"]
-   [nil "--image-pull STRING" "Docker pull policy (missing | always | never)"
-    :default "always"]
+   [nil "--image-pull STRING" "Docker pull policy (missing | always | never); defaults to missing for local-docker, always for SSH"]
    ["-w" "--workload NAME" "Workload to run"
     :missing  (str "--workload " (cli/one-of workloads))
     :validate (workloads (cli/one-of workloads))]
    ["-N" "--nemesis NAME" "Nemesis to apply"
     :default "none"
-    :validate (nemeses (cli/one-of nemeses))]
+    :validate ((merge nemeses local-docker/nemeses)
+               (cli/one-of (merge nemeses local-docker/nemeses)))]
+   [nil "--cluster-manifest PATH" "[Optional] Path to a TopologyManifest (cluster.json) from an infra provider"
+    :id :cluster-manifest-file]
+   [nil "--restate-bin PATH" "[Optional] Local restate-server binary to bind-mount into local-docker containers"]
+   [nil "--restate-env KEY=VAL" "[Optional, repeatable] Extra environment variable override passed to restate-server"
+    :default {}
+    :assoc-fn (fn [m k v]
+                (let [[ek ev] (str/split v #"=" 2)]
+                  (when (or (str/blank? ek) (nil? ev))
+                    (throw (IllegalArgumentException. (str "Expected KEY=VAL for --restate-env, got: " v))))
+                  (assoc-in m [k (keyword ek)] ev)))]
+   [nil "--nemesis-interval SECONDS" "Duration in seconds between nemesis start and stop transitions"
+    :default 5
+    :parse-fn read-string
+    :validate [#(and (number? %) (pos? %)) "Must be a positive number"]]
    [nil "--dynamodb-table NAME" "[Optional] DynamoDB table to use for dynamo-db metadata backend"]
+   [nil "--dynamodb-endpoint-url URL" "[Optional] Overrides the DynamoDB endpoint for local or alternative stores"]
+   [nil "--aws-region REGION" "[Optional] Explicit AWS region for S3/DynamoDB backends"]
    [nil "--metadata-bucket NAME" "[Optional] S3 bucket to use for object-store metadata backend"]
    [nil "--gcs-bucket NAME" "[Optional] GCS bucket to use for object-store metadata backend"]
    [nil "--gcp-credentials-file PATH" "[Optional] GCP service account key (JSON) granting access to the GCS bucket"]

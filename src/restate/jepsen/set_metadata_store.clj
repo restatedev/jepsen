@@ -70,7 +70,7 @@
                        {:body (json/generate-string new-set)
                         :headers {"if-match" (str stored-version)
                                   "etag" (str (inc stored-version))}}))
-        (assoc op :type :ok)))
+        (assoc op :type :ok :node (:node this))))
     (catch [:status 412] {} (assoc op :type :fail :error :precondition-failed :node (:node this)))
     (catch java.net.http.HttpTimeoutException {} (assoc op :type :info :error :timeout :node (:node this)))
     (catch Object {}
@@ -88,11 +88,24 @@
 (defn workload
   "Restate Metadata Store-backed Set test workload, using the replicated store backend"
   [opts]
-  {:client    (SetMetadataStoreClient. set-key opts)
-   :checker   (checker/compose {:set (checker/set-full {:linearizable? true})
-                                :heal (all-nodes-ok-after-final-heal)})
-   :generator (gen/reserve 5 (repeat (r)) (w))
-   :heal-time 10})
+  {:client               (SetMetadataStoreClient. set-key opts)
+   :checker              (checker/compose {:set (checker/set-full {:linearizable? true})
+                                           :heal (all-nodes-ok-after-final-heal)})
+   :generator            (gen/reserve 5 (repeat (r)) (w 0))
+   :post-heal-generator  (gen/reserve 5 (repeat (r)) (w 10000000))
+   :final-read-generator (repeat (r))
+   :uses-backends        #{}
+   :heal-time            10})
+
+(defn- s3-endpoint-env [opts]
+  (when-let [endpoint (:s3-endpoint-url opts)]
+    (let [s3-manifest (get-in opts [:cluster-manifest :backends :s3])
+          region (or (:aws-region opts) (:region s3-manifest) "us-east-1")]
+      (cond-> {:RESTATE_METADATA_CLIENT__AWS_ENDPOINT_URL endpoint
+               :RESTATE_METADATA_CLIENT__AWS_REGION region
+               :RESTATE_METADATA_CLIENT__AWS_ALLOW_HTTP "true"}
+        (:access-key-id opts) (assoc :RESTATE_METADATA_CLIENT__AWS_ACCESS_KEY_ID (:access-key-id opts))
+        (:secret-access-key opts) (assoc :RESTATE_METADATA_CLIENT__AWS_SECRET_ACCESS_KEY (:secret-access-key opts))))))
 
 (defn workload-s3
   "Restate Metadata Store-backed Set test workload, using the object-store backend with an S3 bucket"
@@ -101,13 +114,15 @@
     (when (nil? metadata-bucket)
       (throw (IllegalArgumentException. "Required parameter missing: :metadata-bucket")))
     (merge (workload opts)
-           {:metadata-backend {:store :s3
+           {:uses-backends #{:s3}
+            :metadata-backend {:store :s3
                                :bucket metadata-bucket
                                :key (str (metadata-prefix opts) "/" set-key)}
             :workload-opts
             {:restate-config-toml "restate-server-object-store-metadata.toml"
              :additional-env
-             {:RESTATE_METADATA_CLIENT__PATH (str "s3://" metadata-bucket "/" (metadata-prefix opts))}}})))
+             (merge {:RESTATE_METADATA_CLIENT__PATH (str "s3://" metadata-bucket "/" (metadata-prefix opts))}
+                    (s3-endpoint-env opts))}})))
 
 (def gcp-credentials-mount-path "/gcp-credentials.json")
 
@@ -120,28 +135,39 @@
 
 (defn workload-gcs
   "Restate Metadata Store-backed Set test workload, using the object-store backend with a GCS
-  bucket. Restate reads the bucket natively via gs:// and authenticates with a service account
-  key, which is bind-mounted into the container from --gcp-credentials-file and picked up
-  through Google Application Default Credentials."
+  bucket. Supports both real GCS (--gcp-credentials-file) and the local GCS XML+JSON emulator
+  (:gcs-base-url from cluster manifest, using GOOGLE_SERVICE_ACCOUNT_KEY + GOOGLE_SKIP_SIGNATURE=true)."
   [opts]
   (let [gcs-bucket (:gcs-bucket opts)
+        gcs-base-url (:gcs-base-url opts)
         credentials-file (:gcp-credentials-file opts)]
     (when (nil? gcs-bucket)
       (throw (IllegalArgumentException. "Required parameter missing: :gcs-bucket")))
-    (when (nil? credentials-file)
+    (when (and (nil? gcs-base-url) (nil? credentials-file))
       (throw (IllegalArgumentException. "Required parameter missing: :gcp-credentials-file")))
     (merge (workload opts)
-           {:max-rate gcs-max-rate
-            :metadata-backend {:store :gcs
-                               :bucket gcs-bucket
-                               :key (str (metadata-prefix opts) "/" set-key)
-                               :credentials-file credentials-file}
-            :workload-opts
-            {:restate-config-toml "restate-server-object-store-metadata.toml"
-             :mounted-files {credentials-file gcp-credentials-mount-path}
-             :additional-env
-             {:RESTATE_METADATA_CLIENT__PATH (str "gs://" gcs-bucket "/" (metadata-prefix opts))
-              :GOOGLE_APPLICATION_CREDENTIALS gcp-credentials-mount-path}}})))
+           (cond-> {:uses-backends #{:gcs}
+                    :metadata-backend (cond-> {:store :gcs
+                                               :bucket gcs-bucket
+                                               :key (str (metadata-prefix opts) "/" set-key)}
+                                        credentials-file (assoc :credentials-file credentials-file))
+                    :workload-opts
+                    (cond-> {:restate-config-toml "restate-server-object-store-metadata.toml"
+                             :additional-env
+                             (cond-> {:RESTATE_METADATA_CLIENT__PATH (str "gs://" gcs-bucket "/" (metadata-prefix opts))}
+                               gcs-base-url (assoc :GOOGLE_BASE_URL gcs-base-url
+                                                   :GOOGLE_SKIP_SIGNATURE "true"
+                                                   :GOOGLE_SERVICE_ACCOUNT_KEY
+                                                   (json/generate-string
+                                                    {:private_key "fake"
+                                                     :private_key_id "fake"
+                                                     :client_email "jepsen@local.invalid"
+                                                     :disable_oauth true
+                                                     :gcs_base_url gcs-base-url}))
+                               credentials-file (assoc :GOOGLE_APPLICATION_CREDENTIALS gcp-credentials-mount-path))}
+                      credentials-file (assoc :mounted-files {credentials-file gcp-credentials-mount-path}))}
+             ;; Only cap rate against real GCS's ~1 write/sec single-object limit; local emulator handles full rate.
+             (nil? gcs-base-url) (assoc :max-rate gcs-max-rate)))))
 
 ;; TODO: setup of the Minio server itself is not yet automated, start a server on a node as follows:
 ;;
@@ -173,19 +199,27 @@
               :RESTATE_METADATA_CLIENT__AWS_ACCESS_KEY_ID access-key-id
               :RESTATE_METADATA_CLIENT__AWS_SECRET_ACCESS_KEY secret-access-key}}})))
 
+(defn- ddb-endpoint-env [opts]
+  (when-let [endpoint (:dynamodb-endpoint-url opts)]
+    (cond-> {:RESTATE_METADATA_CLIENT__AWS_ENDPOINT_URL endpoint}
+      (:access-key-id opts) (assoc :RESTATE_METADATA_CLIENT__AWS_ACCESS_KEY_ID (:access-key-id opts))
+      (:secret-access-key opts) (assoc :RESTATE_METADATA_CLIENT__AWS_SECRET_ACCESS_KEY (:secret-access-key opts)))))
+
 (defn workload-ddb
   "Restate Metadata Store-backed Set test workload, using the DynamoDB backend"
   [opts]
   (when (nil? (:dynamodb-table opts))
     (throw (IllegalArgumentException. "Required parameter missing: :dynamodb-table")))
   (merge (workload opts)
-         {:metadata-backend {:store :dynamodb
+         {:uses-backends #{:dynamodb}
+          :metadata-backend {:store :dynamodb
                              :table (:dynamodb-table opts)
                              :key (str (:unique-id opts) "_" set-key)}
           :workload-opts
           {:restate-config-toml "restate-server-ddb-metadata.toml"
            :additional-env
-           {:RESTATE_METADATA_CLIENT__TYPE "dynamo-db"
-            :RESTATE_METADATA_CLIENT__TABLE (:dynamodb-table opts)
-            :RESTATE_METADATA_CLIENT__KEY_PREFIX (str (:unique-id opts) "_")
-            :RESTATE_METADATA_CLIENT__AWS_REGION "us-east-1"}}}))
+           (merge {:RESTATE_METADATA_CLIENT__TYPE "dynamo-db"
+                   :RESTATE_METADATA_CLIENT__TABLE (:dynamodb-table opts)
+                   :RESTATE_METADATA_CLIENT__KEY_PREFIX (str (:unique-id opts) "_")
+                   :RESTATE_METADATA_CLIENT__AWS_REGION (or (:aws-region opts) "us-east-1")}
+                  (ddb-endpoint-env opts))}}))

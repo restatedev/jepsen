@@ -122,10 +122,54 @@ To see the full list of supported workloads and nemesis options, refer to [resta
 
 ### Local testing
 
-For rapid iteration on test workloads on your local machine, disabling SSH will skip the node setup actions. Start Restate and deploy any necessary services, then:
+#### Multi-AZ local Docker mode (recommended)
+
+You can run the full 3-node multi-AZ test suite locally on a single Mac or Linux machine without AWS/GCP/Azure credentials, SSH, or EC2 provisioning. The local stack ([local/docker-compose.yml](local/docker-compose.yml) and [scripts/local-cluster.mts](scripts/local-cluster.mts)) runs VersityGW (S3-compatible with conditional PUT locking), DynamoDB Local, a local GCS XML+JSON emulator (`x-goog-if-generation-match` CAS), Azurite (Azure Blob), an external Witness service, an L7 `storage-proxy`, and the bundled Restate SDK services on a dual-network (`mesh` + `mgmt`) topology and emits a `TopologyManifest` at `local/cluster.json`.
+
+Start the warm backing stack:
+
+```shell
+just local-up
+```
+
+Run any workload and nemesis against the local 3-node cluster (~45-50s per run):
+
+```shell
+just local-test set-vo partition-random-node 15
+just local-test set-mds-s3 s3-commit-drop 15
+just local-test set-mds-gcs gcs-commit-drop 15
+just local-test set-mds-ddb ddb-brownout 15
+just local-test set-vo-s3 snapshot-restore-after-trim 15
+just local-test set-vo-gcs gcs-brownout 15
+just local-test set-vo-az azure-commit-drop 15
+just local-test vo-exclusive clock-skew-forward 15
+just local-test idem-ingress kill-services 15
+```
+
+Or run the local smoke matrix, FIS-grade fault matrix, or GCP Hyperdisk outage repros (`internal#206` / `restate#5843`):
+
+```shell
+just local-smoke
+just local-fis-smoke
+just local-hyperdisk-repro
+```
+
+Available local FIS-grade fault nemeses (backed by [local/fault-plane](local/fault-plane)):
+
+- **Network (`net-agent` sidecar on mesh interface)**: `zonal-partition`, `asymmetric-partition`, `tcp-reset-partition`, `network-grey-failure` (`tc netem` delay/jitter/loss), plus `partition-random-node`
+- **Storage / S3 / DynamoDB / GCS / Azure Blob (L7 `storage-proxy`)**: `s3-brownout`, `s3-commit-drop`, `ddb-brownout`, `gcs-brownout`, `gcs-commit-drop`, `azure-brownout`, `azure-commit-drop`, `snapshot-latest-commit-drop`, `snapshot-restore-after-trim`, `storage-blackhole`
+- **EBS / Hyperdisk / Disk / LazyFS (FUSE3 `disk-fault-fs` on `/restate-data`)**: `ebs-pause`, `ebs-slow`, `ebs-io-error`, `ebs-enospc`, `ebs-readonly`, `lazyfs-quorum-powerloss`, `wal-bitflip-logstore`, `wal-bitflip-metadata`, `wal-truncate-logstore`, `hyperdisk-leader-stall`, `hyperdisk-grey-db-stall`, `hyperdisk-zonal-outage`, `hyperdisk-staggered-follower`
+- **Wall-Clock Skew (`LD_PRELOAD` `libclockskew.so`)**: `clock-skew-forward` (`+5s`), `clock-skew-backward` (`-5s`), `clock-skew-jump-large` (`+65s`)
+- **Process & Compound**: `kill-random-node`, `pause-random-node`, `nuke-partition-state`, `kill-services`, `fis-grey-storm`
+
+To test a locally compiled `restate-server` Linux binary without building or uploading a Docker tarball, pass `--restate-bin /path/to/restate-server` alongside `--cluster-manifest local/cluster.json`. When finished, tear down the local backing stack with `just local-down`.
+
+If `lein` is not installed on the host, `just` automatically builds and runs a Linux runner container ([local/runner/Dockerfile](local/runner/Dockerfile)) with your Docker socket and `~/.m2` cache mounted. On macOS, installing `lein` natively (`brew install leiningen`) is fastest; using the containerized fallback on Docker Desktop requires version 4.34+ with host networking enabled.
+
+#### Single-node manual mode (`--no-ssh`)
+
+For targeting an already-running manual `localhost` Restate instance, disabling SSH skips setup, teardown, and nemeses:
 
 ```shell
 lein run test --node localhost --no-ssh true --time-limit 10 --rate 10 --concurrency 10 --workload set-mds
 ```
-
-In this mode, the test assumes that you have manually set up the target environment - started `restate-server`, deployed the needed services, etc. Similarly, the tear-down phase is also ignored so local processes will be left intact after the run.

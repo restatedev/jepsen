@@ -1,0 +1,149 @@
+# Local multi-AZ backing stack for fast single-machine Jepsen iteration (Linux & macOS).
+#
+# All resources are namespaced by JEPSEN_LOCAL_CLUSTER_ID (default: restate-jepsen-local)
+# so multiple local clusters can run or tear down independently without colliding.
+
+services:
+  s3:
+    image: ${JEPSEN_S3_IMAGE:-versity/versitygw:latest}
+    container_name: ${JEPSEN_LOCAL_CLUSTER_ID:-restate-jepsen-local}-s3
+    environment:
+      ROOT_ACCESS_KEY: ${JEPSEN_AWS_ACCESS_KEY_ID:-jepsen}
+      ROOT_SECRET_KEY: ${JEPSEN_AWS_SECRET_ACCESS_KEY:-jepsen-secret}
+      VGW_REGION: ${JEPSEN_AWS_REGION:-us-east-1}
+    # Use native POSIX xattrs on the Docker volume so object data and Content-Encoding metadata
+    # publish atomically via rename() (avoiding non-atomic two-file sidecar races under concurrent CAS).
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        mkdir -p /data/buckets
+        exec versitygw --port :7070 posix --object-lock-mode local /data/buckets
+    ports:
+      - "127.0.0.1:${JEPSEN_S3_PORT:-29000}:7070"
+    volumes:
+      - s3-data:/data
+    networks:
+      mesh:
+        ipv4_address: ${JEPSEN_MESH_PREFIX:-10.99}.0.10
+
+  dynamodb:
+    image: ${JEPSEN_DDB_IMAGE:-amazon/dynamodb-local:latest}
+    container_name: ${JEPSEN_LOCAL_CLUSTER_ID:-restate-jepsen-local}-dynamodb
+    command: ["-jar", "DynamoDBLocal.jar", "-inMemory", "-sharedDb", "-port", "8000"]
+    ports:
+      - "127.0.0.1:${JEPSEN_DDB_PORT:-28000}:8000"
+    networks:
+      mesh:
+        ipv4_address: ${JEPSEN_MESH_PREFIX:-10.99}.0.11
+
+  storage-proxy:
+    image: ${JEPSEN_NODE_IMAGE:-node:22-alpine}
+    container_name: ${JEPSEN_LOCAL_CLUSTER_ID:-restate-jepsen-local}-storage-proxy
+    environment:
+      S3_UPSTREAM_HOST: ${JEPSEN_MESH_PREFIX:-10.99}.0.10
+      S3_UPSTREAM_PORT: "7070"
+      DDB_UPSTREAM_HOST: ${JEPSEN_MESH_PREFIX:-10.99}.0.11
+      DDB_UPSTREAM_PORT: "8000"
+      GCS_UPSTREAM_HOST: ${JEPSEN_MESH_PREFIX:-10.99}.0.14
+      GCS_UPSTREAM_PORT: "4443"
+      AZURE_UPSTREAM_HOST: ${JEPSEN_MESH_PREFIX:-10.99}.0.15
+      AZURE_UPSTREAM_PORT: "10000"
+      S3_LISTEN_PORT: "7070"
+      DDB_LISTEN_PORT: "8000"
+      GCS_LISTEN_PORT: "4443"
+      AZURE_LISTEN_PORT: "10000"
+      CONTROL_PORT: "9990"
+      JEPSEN_SOURCE_HASH: ${JEPSEN_STORAGE_PROXY_HASH:-dev}
+    command: ["node", "--experimental-strip-types", "/opt/storage-proxy/server.mts"]
+    volumes:
+      - ./fault-plane/storage-proxy:/opt/storage-proxy:ro
+    ports:
+      - "127.0.0.1:${JEPSEN_FAULT_PROXY_PORT:-29990}:9990"
+    depends_on:
+      - s3
+      - dynamodb
+      - gcs
+      - azurite
+    networks:
+      mesh:
+        ipv4_address: ${JEPSEN_MESH_PREFIX:-10.99}.0.20
+
+  gcs:
+    image: ${JEPSEN_NODE_IMAGE:-node:22-alpine}
+    container_name: ${JEPSEN_LOCAL_CLUSTER_ID:-restate-jepsen-local}-gcs
+    environment:
+      GCS_PORT: "4443"
+      JEPSEN_SOURCE_HASH: ${JEPSEN_GCS_EMULATOR_HASH:-dev}
+    command: ["node", "--experimental-strip-types", "/opt/gcs-emulator/server.mts"]
+    volumes:
+      - ./fault-plane/gcs-emulator:/opt/gcs-emulator:ro
+    ports:
+      - "127.0.0.1:${JEPSEN_GCS_PORT:-29443}:4443"
+    networks:
+      mesh:
+        ipv4_address: ${JEPSEN_MESH_PREFIX:-10.99}.0.14
+
+  azurite:
+    image: ${JEPSEN_AZURITE_IMAGE:-mcr.microsoft.com/azure-storage/azurite@sha256:c26024d62bf4a5b88a40968afd217234c00e1fc9a4790dc6105d1ca7979f6eec}
+    container_name: ${JEPSEN_LOCAL_CLUSTER_ID:-restate-jepsen-local}-azurite
+    command:
+      - "azurite-blob"
+      - "--blobHost"
+      - "0.0.0.0"
+      - "--blobPort"
+      - "10000"
+      - "--inMemoryPersistence"
+      - "--skipApiVersionCheck"
+      - "--silent"
+    ports:
+      - "127.0.0.1:${JEPSEN_AZURE_PORT:-29100}:10000"
+    networks:
+      mesh:
+        ipv4_address: ${JEPSEN_MESH_PREFIX:-10.99}.0.15
+
+  services:
+    image: ${JEPSEN_NODE_IMAGE:-node:22-alpine}
+    container_name: ${JEPSEN_LOCAL_CLUSTER_ID:-restate-jepsen-local}-services
+    working_dir: /opt/services
+    environment:
+      WITNESS_URL: http://${JEPSEN_MESH_PREFIX:-10.99}.0.13:9090
+      JEPSEN_SOURCE_HASH: ${JEPSEN_SERVICES_HASH:-dev}
+    command: ["node", "/opt/services/services.js"]
+    volumes:
+      - ../services/dist:/opt/services:ro
+    ports:
+      - "127.0.0.1:${JEPSEN_SERVICES_PORT:-29080}:9080"
+    depends_on:
+      - witness
+    networks:
+      mesh:
+        ipv4_address: ${JEPSEN_MESH_PREFIX:-10.99}.0.12
+
+  witness:
+    image: ${JEPSEN_NODE_IMAGE:-node:22-alpine}
+    container_name: ${JEPSEN_LOCAL_CLUSTER_ID:-restate-jepsen-local}-witness
+    environment:
+      WITNESS_PORT: "9090"
+      JEPSEN_SOURCE_HASH: ${JEPSEN_WITNESS_HASH:-dev}
+    command: ["node", "--experimental-strip-types", "/opt/witness/server.mts"]
+    volumes:
+      - ./fault-plane/witness:/opt/witness:ro
+    ports:
+      - "127.0.0.1:${JEPSEN_WITNESS_PORT:-29090}:9090"
+    networks:
+      mesh:
+        ipv4_address: ${JEPSEN_MESH_PREFIX:-10.99}.0.13
+
+volumes:
+  s3-data:
+
+networks:
+  mesh:
+    name: ${JEPSEN_LOCAL_CLUSTER_ID:-restate-jepsen-local}-mesh
+    driver: bridge
+    ipam:
+      config:
+        - subnet: ${JEPSEN_MESH_PREFIX:-10.99}.0.0/16
+  mgmt:
+    name: ${JEPSEN_LOCAL_CLUSTER_ID:-restate-jepsen-local}-mgmt
+    driver: bridge

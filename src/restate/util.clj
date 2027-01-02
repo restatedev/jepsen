@@ -143,19 +143,21 @@
   [node opts] (or (= 0 (:dedicated-service-nodes opts)) (not (restate-server-node? node opts))))
 
 (defn admin-url
-  "Given a node id, determine the appropriate admin URL to call. In homogeneous
-  clusters, the URL is based on the node address. In heterogeneous clusters,
-  app-server nodes get a statically-assigned random restate-server node to call."
+  "Given a node id, determine the appropriate admin URL to call. When a cluster manifest is
+  active, resolves the node's declared admin_url directly. Otherwise, in homogeneous clusters
+  uses http://<node>:9070, and in heterogeneous clusters picks a restate-server node."
   [node opts]
-  (if (restate-server-node? node opts)
-    (str "http://" node ":9070")
-    (str "http://" (rand-nth (restate-server-nodes opts)) ":9070")))
+  (or (get-in opts [:cluster-manifest :nodes-by-id node :admin_url])
+      (if (restate-server-node? node opts)
+        (str "http://" node ":9070")
+        (str "http://" (rand-nth (restate-server-nodes opts)) ":9070"))))
 
 (defn ingress-url
-  "Given a node id, determine the appropriate ingress URL to call. In homogeneous
-  clusters, the URL is based on the node address. In heterogeneous clusters,
-  app-server nodes get a statically-assigned random restate-server node to call."
+  "Given a node id, determine the appropriate ingress URL to call. When a cluster manifest is
+  active, resolves the node's declared ingress_url directly. Otherwise, in homogeneous clusters
+  uses http://<node>:8080, and in heterogeneous clusters picks a restate-server node."
   [node opts]
-  (if (restate-server-node? node opts)
-    (str "http://" node ":8080")
-    (str "http://" (rand-nth (restate-server-nodes opts)) ":8080")))
+  (or (get-in opts [:cluster-manifest :nodes-by-id node :ingress_url])
+      (if (restate-server-node? node opts)
+        (str "http://" node ":8080")
+        (str "http://" (rand-nth (restate-server-nodes opts)) ":8080"))))

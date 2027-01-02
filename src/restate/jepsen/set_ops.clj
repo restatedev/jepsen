@@ -10,9 +10,13 @@
 (ns restate.jepsen.set-ops)
 
 (defn w
-  []
-  (->> (range)
-       (map (fn [x] {:type :invoke, :f :add, :value x}))))
+  "Pure generator of unique integer set additions starting at `start` (default 0).
+  Use disjoint starting offsets across generator phases (e.g. post-heal) so a
+  re-added element can never reset jepsen.checker/set-full tracking and hide lost writes."
+  ([] (w 0))
+  ([start]
+   (->> (iterate inc start)
+        (map (fn [x] {:type :invoke, :f :add, :value x})))))
 
 (defn r
   []

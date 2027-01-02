@@ -24,6 +24,7 @@
    [restate
     [util :as u]
     [http :as hu]]
+   [restate.jepsen.checker.tail-ok :refer [all-nodes-ok-after-final-heal]]
    [restate.jepsen.common :refer [parse-long-nil]]
    [restate.jepsen.register-ops :refer [r w cas]]))
 
@@ -40,7 +41,8 @@
    (util/await-fn (fn [] (->> (hc/get (str (:ingress-url this) "/restate/call/Register/0/get") (:defaults this))
                               (:status)
                               (= 200))))
-   (when (:dummy? (:ssh opts))
+   (when (and (:dummy? (:ssh opts))
+              (nil? (:cluster-manifest opts)))
      (doseq [k (range 5)]
        (hc/post (str (:ingress-url this) "/restate/call/Register/" k "/clear") (:defaults this)))))
 
@@ -76,9 +78,9 @@
 
       (catch java.net.ConnectException {} (assoc op :type :fail :error :connect :node (:node this)))
 
-      (catch [:status 500] {} (assoc op :type :info :info :server-internal :node (:node this)))
+      (catch [:status 500] {} (assoc op :type :info :error :server-internal :node (:node this)))
       (catch java.net.http.HttpTimeoutException {} (assoc op :type :info :error :timeout :node (:node this)))
-      (catch Object {} (assoc op :type :info)))))
+      (catch Object {} (assoc op :type :info :error :unhandled-exception :node (:node this))))))
 
  (teardown! [_this _test])
 
@@ -88,12 +90,15 @@
   "Restate service-backed Register test workload."
   [opts]
   {:client    (RegisterServiceClient. opts)
-   :checker   (independent/checker
-               (checker/linearizable {:model     (model/cas-register)
-                                      :algorithm :linear}))
+   :checker   (checker/compose
+               {:linearizable (independent/checker
+                               (checker/linearizable {:model     (model/cas-register)
+                                                      :algorithm :linear}))
+                :heal         (all-nodes-ok-after-final-heal)})
    :generator (independent/concurrent-generator
                (:concurrency opts)
                (range)
                (fn [_k]
                  (->> (gen/mix [r w cas])
-                      (gen/limit (:ops-per-key opts)))))})
+                      (gen/limit (:ops-per-key opts)))))
+   :heal-time 10})

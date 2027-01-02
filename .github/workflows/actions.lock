@@ -3,6 +3,12 @@
 # Docs: https://gh.io/actions-lockfile
 version: 'v0.0.3'
 workflows:
+    '.github/workflows/jepsen-local.yml':
+        - 'actions/checkout@v4.4.0'
+        - 'actions/setup-java@v4.9.1'
+        - 'actions/setup-node@v4.4.0'
+        - 'actions/upload-artifact@v4.6.2'
+        - 'delaguardo/setup-clojure@13.0'
     '.github/workflows/jepsen.yml':
         - 'actions/checkout@v4.4.0'
         - 'actions/setup-java@v4.9.1'
