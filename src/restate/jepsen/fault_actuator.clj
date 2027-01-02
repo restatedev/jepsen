@@ -92,7 +92,7 @@
   (when (#{:s3-snapshot :gcs-snapshot :azure-snapshot} (get-in test [:metadata-backend :store]))
     (future
       (try
-        (metadata-backend/trigger-snapshot! test (first (:nodes test)))
+        (metadata-backend/trigger-snapshot! test (first (:nodes test)) {:timeout-ms 4000})
         (catch Exception e
           (info "Background snapshot during active storage fault failed as expected:" (.getMessage e)))))))
 
@@ -924,7 +924,7 @@
           :probability 1.0
           :action "commit_then_drop"}])
        (let [snap-result (try
-                           (metadata-backend/trigger-snapshot! test (first (:nodes test)))
+                           (metadata-backend/trigger-snapshot! test (first (:nodes test)) {:timeout-ms 4000})
                            {:snapshot-cli :ok}
                            (catch Exception e
                              {:snapshot-cli :failed :error (.getMessage e)}))]

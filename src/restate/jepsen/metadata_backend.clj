@@ -76,25 +76,65 @@
     (throw (ex-info (str "restatectl snapshot creation reported failure: " (str/trim output))
                     {:output output}))))
 
-(defn trigger-snapshot!
-  "Triggers an explicit partition snapshot on the cluster so short runs deterministically
-  exercise snapshot creation rather than waiting for Restate's randomized 30-59s timer."
-  [test node]
+(defn- snapshot-export-in-progress? [output]
+  (boolean (re-find #"(?i)snapshot export in progress" (or output ""))))
+
+(defn- run-create-snapshot-once! [test node]
   (if (manifest/local-docker? test)
     (let [container (:container_name (manifest/node-spec test node))
           {:keys [exit out err]} (sh/sh "docker" "exec" container "restatectl"
                                         "snapshots" "create-snapshot" "--yes" "--trim-log")
           combined (str out "\n" err)]
-      (when-not (zero? exit)
-        (throw (ex-info (str "restatectl snapshots create-snapshot failed: " (str/trim combined))
-                        {:exit exit :out out :err err})))
-      (check-snapshot-cli-output! combined)
-      (info "Triggered snapshot via" container ":" (str/trim out)))
-    (let [out (c/on-nodes test [node]
-                          (fn [_test _node]
-                            (c/su (u/restatectl :snapshots :create-snapshot :--yes :--trim-log))))]
-      (check-snapshot-cli-output! (str (get out node)))
-      out)))
+      {:exit exit :out out :err err :combined combined :container container})
+    (try
+      (let [out (c/on-nodes test [node]
+                            (fn [_test _node]
+                              (c/su (u/restatectl :snapshots :create-snapshot :--yes :--trim-log))))
+            combined (str (get out node))]
+        {:exit 0 :out out :err "" :combined combined})
+      (catch Exception e
+        (let [data (ex-data e)
+              combined (str (:out data) "\n" (:err data) "\n" (.getMessage e))]
+          {:exit (or (:exit data) 1)
+           :out (:out data)
+           :err (:err data)
+           :combined combined
+           :exception e})))))
+
+(defn trigger-snapshot!
+  "Triggers an explicit partition snapshot on the cluster so short runs deterministically
+  exercise snapshot creation rather than waiting for Restate's randomized 30-59s timer.
+  Retries transient 'Snapshot export in progress' conflicts (from Restate's periodic
+  snapshotter) up to :timeout-ms. If :already-present? is supplied and returns truthy
+  after an in-progress conflict, stops early so an already-published manifest is verified
+  rather than overwritten."
+  ([test node]
+   (trigger-snapshot! test node {}))
+  ([test node {:keys [timeout-ms poll-ms already-present?]
+               :or {timeout-ms 15000 poll-ms 500}}]
+   (let [deadline (+ (System/currentTimeMillis) timeout-ms)]
+     (loop []
+       (let [{:keys [exit out err combined container exception]} (run-create-snapshot-once! test node)]
+         (if (and (snapshot-export-in-progress? combined)
+                  (< (System/currentTimeMillis) deadline))
+           (do
+             (info "Snapshot export already in progress; waiting before retrying create-snapshot")
+             (Thread/sleep (long poll-ms))
+             (if (and already-present? (already-present?))
+               (do
+                 (info "In-progress snapshot published latest.json; skipping explicit trigger")
+                 nil)
+               (recur)))
+           (do
+             (when exception
+               (throw exception))
+             (when-not (zero? exit)
+               (throw (ex-info (str "restatectl snapshots create-snapshot failed: " (str/trim combined))
+                               {:exit exit :out out :err err})))
+             (check-snapshot-cli-output! combined)
+             (when container
+               (info "Triggered snapshot via" container ":" (str/trim out)))
+             out)))))))
 
 (defn- url-encode-path-segment [s]
   (-> (URLEncoder/encode (str s) "UTF-8")
@@ -358,8 +398,16 @@
                          (str/join "; " (map :error probe-errors)))}
             (do
               ;; Only trigger a fresh snapshot when every partition's latest.json is confirmed 404.
+              ;; If Restate's periodic snapshotter already has an export in flight, wait for it
+              ;; and skip overwriting if it publishes latest.json (or surfaces a non-404 probe error).
               (when (every? :not-found? probes)
-                (trigger-snapshot! test node))
+                (trigger-snapshot!
+                 test node
+                 {:already-present?
+                  (fn []
+                    (let [reprobes (mapv exists-fn keys)]
+                      (or (some (fn [p] (and (not (:found? p)) (not (:not-found? p)))) reprobes)
+                          (every? :found? reprobes))))}))
               (let [results (mapv #(verify-snapshot-manifest-with-ops! get-fn exists-fn %) keys)
                     failed (filter (complement :found?) results)]
                 (if (empty? failed)

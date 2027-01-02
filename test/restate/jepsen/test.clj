@@ -679,4 +679,40 @@
                                     :per-node-deltas {"n1" {:paused-ops-delta 1 :blocked-ms-delta 500}
                                                       "n2" {:paused-ops-delta 0 :blocked-ms-delta 0}}}}]
           (is (true? (:valid? (check [full-start full-stop full-start clipped-stop]))))
-          (is (false? (:valid? (check [full-start clipped-stop])))))))))
+          (is (false? (:valid? (check [full-start clipped-stop])))))))
+
+  (testing "trigger-snapshot! retries transient 'Snapshot export in progress' conflicts and respects :already-present?"
+    (let [fake-test {:cluster-manifest {:provider "local-docker"
+                                        :nodes [{:id "n1" :container_name "c-n1"}]}}
+          in-progress-err {:exit 0
+                           :out ""
+                           :err "ERROR restatectl: Failed to create snapshot: SnapshotCreationFailed(\"Snapshot export in progress for partition 0\")"}]
+      (testing "succeeds on retry after transient in-progress conflict"
+        (let [calls (atom 0)]
+          (with-redefs [clojure.java.shell/sh (fn [& _]
+                                                (if (= 1 (swap! calls inc))
+                                                  in-progress-err
+                                                  {:exit 0 :out "Snapshot created" :err ""}))]
+            (is (= "Snapshot created"
+                   (metadata-backend/trigger-snapshot! fake-test "n1" {:timeout-ms 2000 :poll-ms 10})))
+            (is (= 2 @calls)))))
+      (testing "stops early when :already-present? becomes true after in-progress conflict"
+        (let [calls (atom 0)]
+          (with-redefs [clojure.java.shell/sh (fn [& _]
+                                                (swap! calls inc)
+                                                in-progress-err)]
+            (is (nil? (metadata-backend/trigger-snapshot!
+                       fake-test "n1"
+                       {:timeout-ms 2000 :poll-ms 10 :already-present? (constantly true)})))
+            (is (= 1 @calls)))))
+      (testing "fails closed immediately on non-transient errors and on timeout"
+        (let [calls (atom 0)]
+          (with-redefs [clojure.java.shell/sh (fn [& _]
+                                                (swap! calls inc)
+                                                {:exit 0 :out "" :err "ERROR Failed to create snapshot: AccessDenied"})]
+            (is (thrown-with-msg? clojure.lang.ExceptionInfo #"AccessDenied"
+                                  (metadata-backend/trigger-snapshot! fake-test "n1" {:timeout-ms 2000 :poll-ms 10})))
+            (is (= 1 @calls))))
+        (with-redefs [clojure.java.shell/sh (fn [& _] in-progress-err)]
+          (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Snapshot export in progress"
+                                (metadata-backend/trigger-snapshot! fake-test "n1" {:timeout-ms 0 :poll-ms 10})))))))))
